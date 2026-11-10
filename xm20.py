@@ -1,0 +1,62 @@
+"""
+xm20.py - entry point for the XM20 EEG headband toolkit.  Run from the repository root.
+
+  python xm20.py baseline             per-user baseline (run first for each person, ~90 s)
+  python xm20.py collect              collect FOCUS / RELAX data and train the user's SVM (~2.5 min)
+  python xm20.py focus                live focus level: deep focus / focused / distracted / much distracted
+  python xm20.py focus --report       print today's focus log summary
+  python xm20.py viewer               all-in-one live dashboard
+  python xm20.py flappy               clench-controlled Flappy Bird
+  python xm20.py scan [ADDRESS]       Bluetooth LE scan, or dump one device's services and raw bytes
+  python xm20.py train [user]         retrain the focus SVM from saved sessions and print the report
+  python xm20.py report [user]        print the saved model's report
+  python xm20.py models               list users with focus data and models
+
+Every app accepts --sim (fake data, no band needed). Only one app can hold the band at a time.
+"""
+import importlib
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+# command -> (module, function, fixed leading arguments or None)
+COMMANDS = {
+    "baseline": ("xm20.apps.baseline", "main", None),
+    "collect": ("xm20.apps.focus_collect", "main", None),
+    "focus": ("xm20.apps.focus", "main", None),
+    "viewer": ("xm20.apps.viewer", "main", None),
+    "flappy": ("xm20.apps.flappy", "main", None),
+    "scan": ("xm20.apps.scan", "main", None),
+    "train": ("xm20.focus_model", "cli", ["train"]),
+    "report": ("xm20.focus_model", "cli", ["report"]),
+    "models": ("xm20.focus_model", "cli", ["list"]),
+}
+
+
+def usage():
+    print(__doc__.strip())
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        usage()
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd not in COMMANDS:
+        print(f"unknown command {cmd!r}\n")
+        usage()
+        return 2
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from xm20.paths import ensure_dirs
+    ensure_dirs()
+    module, func, fixed = COMMANDS[cmd]
+    sys.argv = [f"xm20 {cmd}"] + rest          # the apps read their own flags from sys.argv when imported
+    fn = getattr(importlib.import_module(module), func)
+    return fn(fixed + rest) if fixed is not None else fn()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,129 @@
+# XM20 EEG headband toolkit
+
+Python tools for the **NGTeco x WAGAWAGA XM20** (ZKBrain *XMind20*): a Bluetooth headband with one dry
+forehead EEG electrode and open-ear speakers, launched by ZKTeco in October 2026. The band streams raw
+EEG over Bluetooth Low Energy with no pairing and no app required, so this repository talks to it directly:
+live dashboard, per-user calibration, a focused / unfocused SVM, a live focus-level display, and a
+clench-controlled game.
+
+Everything runs on Windows, macOS or Linux with Python 3.11+. Nothing is sent anywhere; all data stays in `data/`.
+
+## Install
+
+```bash
+pip install -r requirements.txt
+```
+
+On Windows, Smart App Control blocks the unsigned Bluetooth library that `bleak` needs. If `python xm20.py scan`
+fails with "Application Control policy has blocked this file", Smart App Control has to be off.
+
+## Quick start, in this order
+
+Switch the band on, put it on bare forehead skin, and close the XNeuro phone app (the band accepts one
+connection at a time). Then, from the repository root:
+
+```bash
+python xm20.py scan              # optional: confirms the band is visible as XMind20
+```
+
+```bash
+python xm20.py baseline          # 1. ~90 s per person: name, contact check, eyes open / closed, clench and blink calibration
+```
+
+```bash
+python xm20.py collect           # 2. ~2.5 min: focus / relax blocks, then the SVM is trained and reported
+```
+
+```bash
+python xm20.py focus             # 3. live level: DEEP FOCUS / FOCUSED / DISTRACTED / MUCH DISTRACTED
+```
+
+Close each window before starting the next app. The `launchers/` folder has double-click `.bat` files for the
+same commands, numbered in this order.
+
+Repeat step 2 on another day or two; every run retrains on all of that user's sessions and the model
+usually only becomes solid after two or three.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `python xm20.py baseline` | Per-user calibration. Saves `data/profiles/<name>.json` and makes that name the current user. |
+| `python xm20.py collect` | Alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. Options: `--blocks 4`, `--block-s 45`, `--task subtract`. |
+| `python xm20.py focus` | Live focus level with timeline and per-level time. Logs to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
+| `python xm20.py viewer` | Dashboard: raw EEG, spectrum, band powers, attention and meditation, derived indices, state and mood estimate, SVM level, connection banner. `--no-log` skips raw CSV appends, `--seconds N` auto-stops. |
+| `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
+| `python xm20.py scan [ADDRESS]` | BLE scan, or dump a device's services and 30 s of raw bytes. |
+| `python xm20.py train [user]` | Retrain the focus SVM from saved sessions. |
+| `python xm20.py report [user]` | Print the saved model's report. |
+| `python xm20.py models` | List users with data and models. |
+
+Every app accepts `--sim` for synthetic data without the band, and `--user NAME` where it makes sense.
+
+## How the pieces fit
+
+```
+xm20.py                 entry point (python xm20.py <command>)
+xm20/
+  stream.py             Bluetooth connection in a background thread, auto-reconnect, ThinkGear parser,
+                        clench / blink detection with adaptive thresholds, simulation mode
+  features.py           2 s window -> relative band powers (delta..gamma) and derived indices
+  profile.py            per-user baseline profiles (JSON) and the "current user" pointer
+  focus_model.py        the focus SVM: feature extraction (shared by training and live use),
+                        training with leave-blocks-out validation, FocusClassifier with smoothing,
+                        hysteresis and the four live levels
+  ui.py                 colours, beep, connection status for the Tk apps
+  paths.py              where data/ and models/ live
+  apps/                 baseline, focus_collect, focus, viewer, flappy, scan
+launchers/              double-click .bat files (Windows)
+docs/DEVICE.md          what we know about the band: identity, UUIDs, packet format, unknown bytes
+data/                   generated, git-ignored: profiles, focus sessions, logs, raw captures
+models/                 generated, git-ignored: trained SVMs
+```
+
+## The focus model, briefly
+
+Every second the last two seconds of raw EEG become about two dozen numbers: relative power in delta,
+theta, alpha, beta and gamma; ratios such as alpha/beta and beta/(alpha+theta); spectral flatness;
+roughness (muscle energy) and amplitude; the band's own attention, meditation and eight band powers.
+
+`collect` records those rows during alternating blocks. FOCUS blocks flash letters at a fixation dot and
+the user counts a target letter, then types the count, so the session knows whether they really were on
+task. RELAX blocks are breathing with a slowly pulsing dot. Both keep the eyes still, so the model can
+only learn the mental difference, not eye movement. The first 3 s of each block and any second with a
+clench, blink, big movement or poor contact are excluded.
+
+The classifier is a support vector machine with an RBF kernel on standardised features, class-balanced.
+It is validated leave-blocks-out: whole blocks are held out, never random windows, because neighbouring
+windows overlap. The report also shows what the band's built-in attention score reaches on its own, as
+the bar the SVM has to beat, and which features separated the classes. A model that fails to beat that
+bar is saved but not used; the apps fall back to the attention score and say so.
+
+Live, the probability is smoothed and mapped to four levels with hysteresis and a 2 s dwell:
+
+| Level | Smoothed focus probability |
+|---|---|
+| deep focus | 80% and above |
+| focused | 55 to 80% |
+| distracted | 30 to 55% |
+| much distracted | below 30% |
+
+## Honest limits
+
+- One forehead electrode sees a narrow slice of the brain. The model separates "counting letters" from
+  "breathing calmly" for one person; that is a proxy for focus, not a measurement of it.
+- Models are per person and drift day to day. Collect again when results look off.
+- Facial muscle is far stronger than any brainwave. Keep the jaw still during collection, or the model
+  learns frowning instead of focus. Artifact rejection is the guard, not a cure.
+- Expect 70-90% per-second accuracy on good data; the smoothing makes the displayed level steadier than that.
+- Use it for things the wearer wants to know. Do not use it to grade or monitor someone else.
+
+## Troubleshooting
+
+- **Not connected**: band off, XNeuro still connected on the phone, or another XM20 app still open.
+- **Off skin / poor contact**: slide the band below the hairline, press for a few seconds, a damp forehead helps.
+- **Baseline says "no alpha response"**: eyes drifted or weak frontal alpha. Redo once with a fixed gaze;
+  the clench and blink calibration are still valid either way.
+- **Report says the model will not be used**: the conditions did not differ enough. Do another `collect`
+  session, keep the gaze on the dot, and keep the face still.
+- **Windows Bluetooth settings never show the band**: expected. The apps open a temporary BLE link instead of pairing.

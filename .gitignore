@@ -1,0 +1,10 @@
+# generated at runtime: recordings, profiles, logs, trained models
+data/
+models/
+
+# python
+__pycache__/
+*.pyc
+*.joblib
+.venv/
+venv/
