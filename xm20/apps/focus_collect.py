@@ -3,7 +3,7 @@ xm20.py collect - collect labelled FOCUS / RELAX data and (re)train the user's S
 
   python xm20.py collect                       # current user (set by the baseline app)
   python xm20.py collect --blocks 6 --block-s 30
-  python xm20.py collect --task subtract       # the older silent-arithmetic focus task
+  python xm20.py collect --task letters        # only one focus task: letters, typing or subtract
   python xm20.py collect --sim --auto simtest --block-s 8    # headless test
 
 Protocol: contact check, then alternating RELAX / FOCUS blocks. The start screen picks 2 to 8 blocks in total
@@ -12,11 +12,16 @@ Protocol: contact check, then alternating RELAX / FOCUS blocks. The start screen
 Every session adds to the same user's earlier ones: the start screen shows what that name already has, and
 training always uses ALL of their sessions, so short top-up sessions (even 2 blocks) keep improving one model.
 The first session needs at least 4 blocks (2 focus + 2 relax) before a model can be trained.
+  FOCUS blocks take turns between two tasks, so every 2 focus blocks hold one of each:
   FOCUS  (letters) : letters flash one at a time AT the dot; count how often the target letter
                      appears; type your count afterwards. Forces continuous attention with no eye
                      movement, and the answer shows whether you really were on task.
+  FOCUS  (typing)  : one short passage slides along a line through the dot; type the letter above
+                     the dot. Only accuracy is scored (wrong keys / keys pressed), never speed;
+                     Backspace fixes a slip but the wrong key still counts. The passage repeats if
+                     someone reaches its end. Only the accuracy is saved, not the typed text.
   RELAX            : the dot slowly grows and shrinks; breathe with it. Eyes stay on the dot.
-Which condition comes first alternates from session to session.
+Which condition comes first, and which focus task comes first, alternate from session to session.
 
 One feature row per second (the same extract_row the live apps use) goes to
 data/focus/<user>/<timestamp>.csv with its label. The first 3 s of each block and any second
@@ -30,6 +35,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk
 from datetime import datetime
 
@@ -56,13 +62,42 @@ MIN_BLOCKS, MAX_BLOCKS = 2, 8
 BLOCKS = min(MAX_BLOCKS, max(MIN_BLOCKS, arg("--blocks", 4, int)))   # in total, alternating; the start screen can change it
 TRAIN_MIN_BLOCKS = 4                      # the trainer needs 2 focus + 2 relax clean blocks across all sessions
 BLOCK_S = arg("--block-s", 30.0, float)
-TASK = arg("--task", "letters")           # "letters" or "subtract"
+TASK = arg("--task", "mixed")             # "mixed" (letters and typing take turns), "letters", "typing" or "subtract"
+FOCUS_TASKS = {"mixed": ("letters", "typing"), "letters": ("letters",), "typing": ("typing",),
+               "subtract": ("subtract",)}
 DISCARD_S, INTRO_S = 3, 5
+CANVAS_W, CANVAS_H = 820, 200             # wide enough for the typing line; the dot is always at its centre
+DOT_Y = 100
+TYPE_FONT = ("Consolas", 24)              # monospaced, so every character sits in a fixed slot
+# The one typing passage. Every typing block uses it; it loops if someone types past the end.
+PASSAGE = ("The old lighthouse stood at the end of a narrow road that few people used anymore. "
+           "Every evening the keeper climbed the spiral stairs, wiped the salt from the glass and lit "
+           "the lamp before the sun went down. Ships no longer needed the light to find the port, but "
+           "the town liked to see it turning, slow and steady, across the dark water.")
+PASSAGE_LOOP = PASSAGE + " "
 CONTACT_GOOD_S, CONTACT_TIMEOUT_S = 3, 60
 LETTER_ON, LETTER_GAP = 0.5, 0.25         # letter task timing
 TARGET_RATE = 0.22
 BREATH_IN, BREATH_OUT = 4.0, 6.0           # relax breathing guide
 ANSWER_TIMEOUT_S = 12
+
+
+def schedule(n_blocks, previous, task=TASK):
+    """(blocks, tasks) for a session: blocks alternate relax/focus, and each focus block gets the next task
+    from FOCUS_TASKS[task] in turn. `previous` (this person's earlier session count) flips both orders."""
+    first, other = ("relax", "focus") if previous % 2 == 0 else ("focus", "relax")
+    blocks = ([first, other] * MAX_BLOCKS)[:n_blocks]
+    order = FOCUS_TASKS[task][::-1] if previous % 2 else FOCUS_TASKS[task]
+    tasks, k = [], 0
+    for b in blocks:
+        tasks.append(order[k % len(order)] if b == "focus" else None)
+        k += b == "focus"
+    return blocks, tasks
+
+
+def accuracy(keys, errors):
+    """Typing accuracy in percent (keys that were right / keys pressed), or None if nothing was typed."""
+    return (keys - errors) / keys * 100 if keys else None
 
 
 class CollectApp(tk.Tk):
@@ -81,8 +116,10 @@ class CollectApp(tk.Tk):
         self.sub = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 14), wraplength=780, justify="center")
         self.sub.pack()
         # one canvas for the dot, the breathing circle and the letters, so the gaze never has to move
-        self.canvas = tk.Canvas(self, width=240, height=200, bg=BG, highlightthickness=0)
+        self.canvas = tk.Canvas(self, width=CANVAS_W, height=CANVAS_H, bg=BG, highlightthickness=0)
         self.canvas.pack(pady=4)
+        self.type_cw = tkfont.Font(family=TYPE_FONT[0], size=TYPE_FONT[1]).measure("0")
+        self.bind("<Key>", self.on_key)           # typing blocks; every widget's events reach the window binding
         self.count = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 40, "bold"))
         self.count.pack()
         style = ttk.Style(self)
@@ -136,12 +173,17 @@ class CollectApp(tk.Tk):
         self.user = None
         self.rows = []
         self.blocks = []
+        self.tasks = []                   # focus task per block ("letters", "typing", "subtract"), None for relax
         self.block_i = 0
         self.num = self.step = 0
         self.target = ""
         self.letters = []
         self.n_targets = 0
-        self.answers = []                 # (truth, answered) per focus block
+        self.answers = []                 # (truth, answered) per letters block
+        self.typing_results = []          # (keys pressed, wrong keys) per typing block
+        self.type_pos = self.type_keys = self.type_errors = 0
+        self.type_marks = []              # right/wrong for each character typed so far (Backspace removes)
+        self.auto_key_t = 0
         self.good_since = None
         self.force = False
         self.last_sample_t = 0
@@ -157,10 +199,60 @@ class CollectApp(tk.Tk):
     def draw_dot(self, r=12, text="", colour=BLUE):
         c = self.canvas
         c.delete("all")
-        cx, cy = 120, 100
+        cx, cy = CANVAS_W // 2, DOT_Y
         c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=colour, outline="")
         if text:
             c.create_text(cx, cy, text=text, fill=FG, font=(FONT, 64, "bold"))
+
+    def draw_typing(self):
+        """One line of the passage through the screen centre, the character to type right above the dot.
+        Typed characters slide off to the left (grey if right, red and underlined if wrong)."""
+        c = self.canvas
+        c.delete("all")
+        cx, cw, pos = CANVAS_W // 2, self.type_cw, self.type_pos
+        y = DOT_Y - 44
+        ahead = (CANVAS_W // 2 - 10) // cw
+        for i in range(max(0, pos - ahead // 2), pos + ahead + 1):
+            x = cx + (i - pos) * cw
+            colour = FG
+            if i < pos:
+                ok = self.type_marks[i]
+                colour = DIM if ok else RED
+                if not ok:
+                    c.create_rectangle(x - cw / 2, y + 20, x + cw / 2, y + 24, fill=RED, outline="")
+            elif i == pos:
+                c.create_rectangle(x - cw / 2 - 1, y - 22, x + cw / 2 + 1, y + 24, fill=PANEL, outline="")
+                c.create_rectangle(x - cw / 2, y + 20, x + cw / 2, y + 24, fill=BLUE, outline="")
+            c.create_text(x, y, text=PASSAGE_LOOP[i % len(PASSAGE_LOOP)], fill=colour, font=TYPE_FONT)
+        c.create_oval(cx - 6, DOT_Y - 6, cx + 6, DOT_Y + 6, fill=BLUE, outline="")
+
+    def current_task(self):
+        return self.tasks[self.block_i] if self.block_i < len(self.tasks) else None
+
+    def on_key(self, e):
+        if self.phase != "block" or self.current_task() != "typing":
+            return None
+        if e.keysym == "BackSpace":
+            self.type_backspace()
+        elif len(e.char) == 1 and e.char.isprintable():
+            self.type_key(e.char)
+        else:
+            return None                          # Shift, arrows, Tab, Enter...: ignored
+        return "break"
+
+    def type_key(self, ch):
+        ok = ch == PASSAGE_LOOP[self.type_pos % len(PASSAGE_LOOP)]
+        self.type_keys += 1
+        self.type_errors += not ok
+        self.type_marks.append(ok)
+        self.type_pos += 1
+        self.draw_typing()
+
+    def type_backspace(self):
+        if self.type_pos:                        # fixes the text on screen; the wrong key stays counted
+            self.type_pos -= 1
+            self.type_marks.pop()
+            self.draw_typing()
 
     # ------------------------------------------------------------ screens
     def show_name(self):
@@ -192,9 +284,12 @@ class CollectApp(tk.Tk):
         n = self.n_blocks
         for k, b in self.block_btns.items():
             b.config(bg=BLUE if k == n else PANEL, fg="white" if k == n else DIM)
-        nf, nr = n // 2, n - n // 2                  # relax or focus gets the odd block; the order alternates per session
-        total = (n * (BLOCK_S + INTRO_S) + nf * 6) / 60
-        task = "count a target letter at the dot" if TASK == "letters" else "silent subtraction"
+        nf = n // 2                                  # relax or focus gets the odd block; the order alternates per session
+        n_letters = {"mixed": (nf + 1) // 2, "letters": nf}.get(TASK, 0)   # each ends with ~6 s to type the count
+        total = (n * (BLOCK_S + INTRO_S) + n_letters * 6) / 60
+        task = {"mixed": "count a letter at the dot, or type a short text accurately (they take turns)",
+                "letters": "count a target letter at the dot", "typing": "type a short text accurately",
+                "subtract": "silent subtraction"}[TASK]
         self.sub.config(text=f"{n} blocks of {BLOCK_S:.0f} s, FOCUS and RELAX alternating (about {total:.1f} min).\n"
                              f"Focus = {task}. Relax = breathe with the dot.\n"
                              "Eyes stay on the dot in both. Band on bare skin, phone app closed, face still.", fg=DIM)
@@ -233,12 +328,11 @@ class CollectApp(tk.Tk):
         self.user = name
         previous = len(list_sessions(name))
         self.meta_before = load_meta(name)
-        first = "relax" if previous % 2 == 0 else "focus"
-        other = "focus" if first == "relax" else "relax"
-        self.blocks = ([first, other] * MAX_BLOCKS)[:self.n_blocks]
+        self.blocks, self.tasks = schedule(self.n_blocks, previous)
         self.block_i = 0
         self.rows = []
         self.answers = []
+        self.typing_results = []
         self.train_result = None
         self.name_frame.pack_forget()
         self.summary.pack_forget()
@@ -253,7 +347,7 @@ class CollectApp(tk.Tk):
     def blocks_text(self):
         parts = []
         for i, b in enumerate(self.blocks):
-            ch = "F" if b == "focus" else "R"
+            ch = {"letters": "L", "typing": "T", "subtract": "F", None: "R"}[self.tasks[i]]
             parts.append(f"[{ch}]" if i == self.block_i else f" {ch} ")
         return f"block {min(self.block_i + 1, len(self.blocks))}/{len(self.blocks)}    " + "".join(parts)
 
@@ -273,8 +367,8 @@ class CollectApp(tk.Tk):
             self.sub.config(text="Adjust the band until the signal reads GOOD for 3 seconds.\nA little moisture on the forehead helps.")
             self.draw_dot()
         elif phase == "intro":
-            label = self.blocks[self.block_i]
-            if label == "focus" and TASK == "letters":
+            task = self.current_task()
+            if task == "letters":
                 self.target = random.choice("ABCDEFGHJKLMNPRSTUVXYZ")
                 n = int(math.ceil(BLOCK_S / (LETTER_ON + LETTER_GAP)))
                 others = [ch for ch in string.ascii_uppercase if ch not in (self.target, "I", "O", "Q", "W")]
@@ -283,7 +377,13 @@ class CollectApp(tk.Tk):
                 self.instr.config(text=f"Next: FOCUS. Count the letter  {self.target}")
                 self.sub.config(text=f"Letters will flash at the dot. Count every  {self.target}  silently.\n"
                                      "Eyes on the dot, face and jaw still. You will type your count afterwards.")
-            elif label == "focus":
+            elif task == "typing":
+                self.type_pos = self.type_keys = self.type_errors = 0
+                self.type_marks = []
+                self.instr.config(text="Next: FOCUS. Type the text")
+                self.sub.config(text="A line of text slides through the dot: type the letter just above it.\n"
+                                     "Accuracy counts, not speed. Backspace fixes a slip. Eyes on the dot, face still.")
+            elif task == "subtract":
                 self.num, self.step = random.randint(300, 999), random.choice((6, 7, 8))
                 self.instr.config(text="Next: FOCUS")
                 self.sub.config(text=f"Start at {self.num} and keep subtracting {self.step} in your head.\n"
@@ -294,13 +394,21 @@ class CollectApp(tk.Tk):
                                      "Eyes on the dot, nothing to think about, face loose.")
             self.draw_dot()
         elif phase == "block":
-            label = self.blocks[self.block_i]
-            if label == "focus" and TASK == "letters":
+            label, task = self.blocks[self.block_i], self.current_task()
+            if task == "letters":
                 self.instr.config(text=f"FOCUS    count the  {self.target}")
                 self.sub.config(text="eyes on the dot, face still")
                 beep(1100, 120)
                 self.after(180, lambda: beep(1100, 120))
-            elif label == "focus":
+            elif task == "typing":
+                self.instr.config(text="FOCUS    type the text above the dot")
+                self.sub.config(text="accuracy, not speed")
+                self.canvas.focus_set()          # keys go to the window binding, not a hidden entry box
+                self.draw_typing()
+                self.auto_key_t = time.time() + 0.5
+                beep(1100, 120)
+                self.after(180, lambda: beep(1100, 120))
+            elif task == "subtract":
                 self.instr.config(text=f"FOCUS    {self.num}  -  {self.step}  -  {self.step}  -  ...")
                 self.sub.config(text="keep subtracting silently, face still")
                 beep(1100, 120)
@@ -363,13 +471,18 @@ class CollectApp(tk.Tk):
             if left <= 0:
                 self.set_phase("block")
         elif self.phase == "block":
-            label = self.blocks[self.block_i]
+            label, task = self.blocks[self.block_i], self.current_task()
             left = BLOCK_S - el
             self.bar["value"] = min(100, el / BLOCK_S * 100)
-            if label == "focus" and TASK == "letters":
+            if task == "letters":
                 i = int(el // (LETTER_ON + LETTER_GAP))
                 showing = (el - i * (LETTER_ON + LETTER_GAP)) < LETTER_ON and i < len(self.letters)
                 self.draw_dot(r=6, text=self.letters[i] if showing else "")
+            elif task == "typing":                # redrawn on every key; --auto types ~4 keys/s, 1 in 20 wrong
+                if AUTO and now >= self.auto_key_t:
+                    self.auto_key_t = now + 0.25
+                    want = PASSAGE_LOOP[self.type_pos % len(PASSAGE_LOOP)]
+                    self.type_key(want if random.random() > 0.05 else "#")
             elif label == "relax":
                 cycle = BREATH_IN + BREATH_OUT
                 t = el % cycle
@@ -383,16 +496,21 @@ class CollectApp(tk.Tk):
                 self.last_sample_t = now
                 row = extract_row(s, now)
                 if row:
-                    row.update(block=self.block_i, label=label, sec_in_block=int(el), warmup=int(el < DISCARD_S))
+                    row.update(block=self.block_i, label=label, task=task or "", sec_in_block=int(el),
+                               warmup=int(el < DISCARD_S))
                     self.rows.append(row)
                     clean = sum(1 for r in self.rows if r["block"] == self.block_i and not r["artifact"] and not r["warmup"])
-                    base = {"relax": "in as it grows, out as it shrinks"}.get(label, "eyes on the dot, face still")
+                    base = {"relax": "in as it grows, out as it shrinks",
+                            "typing": "accuracy, not speed"}.get(task or label, "eyes on the dot, face still")
                     self.sub.config(text=f"{base}      clean seconds: {clean}      {int(max(left, 0))} s left")
             if left <= 0:
-                if label == "focus" and TASK == "letters":
+                if task == "letters":
                     beep(880, 150)
                     self.set_phase("answer")
                 else:
+                    if task == "typing":
+                        self.typing_results.append((self.type_keys, self.type_errors))
+                        beep(880, 150)
                     self.next_block()
         elif self.phase == "answer":
             if el > ANSWER_TIMEOUT_S:
@@ -418,17 +536,24 @@ class CollectApp(tk.Tk):
         nf = sum(1 for r in clean if r["label"] == "focus")
         nr = sum(1 for r in clean if r["label"] == "relax")
         prof = load_profile(self.user)
-        task_line = ""
+        checks = []
         if self.answers:
             hits = sum(1 for truth, given in self.answers if given is not None and abs(given - truth) <= 1)
-            task_line = "   task check: " + ", ".join(f"{g if g is not None else '-'}/{t}" for t, g in self.answers) \
-                        + f"  ({hits}/{len(self.answers)} within 1)"
+            checks.append("letters " + ", ".join(f"{g if g is not None else '-'}/{t}" for t, g in self.answers)
+                          + f"  ({hits}/{len(self.answers)} within 1)")
+        typing_acc = [accuracy(k, e) for k, e in self.typing_results]
+        if typing_acc:
+            checks.append("typing " + ", ".join("nothing typed" if a is None else f"{a:.0f}%" for a in typing_acc)
+                          + " accurate")
+        task_line = ("   task check: " + ";  ".join(checks)) if checks else ""
         append_session_index({
             "session": path.replace("\\", "/").split("/")[-1][:-4], "user": self.user,
             "created": datetime.now().isoformat(timespec="seconds"),
             "blocks": len(self.blocks), "block_s": BLOCK_S, "first": self.blocks[0], "task": TASK,
             "rows": n, "clean_rows": len(clean), "clean_focus": nf, "clean_relax": nr,
             "task_answers": ";".join(f"{g}/{t}" for t, g in self.answers),
+            "typing_accuracy": ";".join("" if a is None else f"{a:.1f}" for a in typing_acc),
+            "typing_keys": ";".join(str(k) for k, _ in self.typing_results),
             "sim": int(SIM), "baseline_profile": (prof or {}).get("created", ""),
         })
         self.instr.config(text=f"Session saved, {self.user}")
@@ -501,6 +626,8 @@ class CollectApp(tk.Tk):
 
 
 def main():
+    if TASK not in FOCUS_TASKS:
+        sys.exit(f"--task must be one of: {', '.join(FOCUS_TASKS)}")
     app = CollectApp()
     try:
         app.mainloop()

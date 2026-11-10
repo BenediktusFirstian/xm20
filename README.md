@@ -49,7 +49,7 @@ usually only becomes solid after two or three.
 | Command | What it does |
 |---|---|
 | `python xm20.py baseline` | Per-user calibration. Saves `data/profiles/<name>.json` and makes that name the current user. |
-| `python xm20.py collect` | Alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. The start screen picks 2 to 8 blocks and shows what that name already has; every session adds to the same person's earlier ones and the model retrains on all of them (before / after accuracy shown). A first session needs 4+ blocks to train. Options: `--blocks 6` (pre-select, total), `--block-s 45`, `--task subtract`. |
+| `python xm20.py collect` | Alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. The start screen picks 2 to 8 blocks and shows what that name already has; every session adds to the same person's earlier ones and the model retrains on all of them (before / after accuracy shown). A first session needs 4+ blocks to train. FOCUS blocks take turns between letter counting and a typing-accuracy test. Options: `--blocks 6` (pre-select, total), `--block-s 45`, `--task letters` / `typing` / `subtract` (one focus task only). |
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). Logs to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
 | `python xm20.py viewer` | Dashboard: raw EEG, spectrum, band powers, attention and meditation, derived indices, state and mood estimate, connection banner. Raw device data only: no user, profile or model. `--no-log` skips raw CSV appends, `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
@@ -92,10 +92,14 @@ Every second the last two seconds of raw EEG become about two dozen numbers: rel
 theta, alpha, beta and gamma; ratios such as alpha/beta and beta/(alpha+theta); spectral flatness;
 roughness (muscle energy) and amplitude; the band's own attention, meditation and eight band powers.
 
-`collect` records those rows during alternating blocks. FOCUS blocks flash letters at a fixation dot and
-the user counts a target letter, then types the count, so the session knows whether they really were on
-task. RELAX blocks are breathing with a slowly pulsing dot. Both keep the eyes still, so the model can
-only learn the mental difference, not eye movement. The first 3 s of each block and any second with a
+`collect` records those rows during alternating blocks. FOCUS blocks take turns between two tasks, so
+every two focus blocks hold one of each. In the letters task, letters flash at a fixation dot and the user
+counts a target letter, then types the count, so the session knows whether they really were on task. In
+the typing task, one short passage slides along a line through the dot and the user types the letter
+above it. Only accuracy is scored, never speed, and only that number is saved. RELAX blocks are
+breathing with a slowly pulsing dot. All of them keep the eyes on the dot, so the model mostly learns the
+mental difference, not eye movement. Typing does add finger movement and a little reading-ahead, which a
+forehead electrode can pick up. The first 3 s of each block and any second with a
 clench, blink, big movement or poor contact are excluded.
 
 The classifier is a support vector machine with an RBF kernel on standardised features, class-balanced.

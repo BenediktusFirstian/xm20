@@ -56,7 +56,7 @@ def level_index(p):
 MODEL_FEATURES = ["Delta", "Theta", "Alpha", "Beta", "Gamma",
                   "relax", "engage", "drowsy", "tension", "tbr", "entropy", "hf", "lf",
                   "attention", "meditation"] + [f"dev_{b}" for b in BANDS]
-ROW_FIELDS = ["t", "session", "block", "label", "sec_in_block", "warmup", "artifact",
+ROW_FIELDS = ["t", "session", "block", "label", "task", "sec_in_block", "warmup", "artifact",
               "signal", "p2p", "clench", "blink"] + MODEL_FEATURES
 
 
