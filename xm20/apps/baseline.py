@@ -13,7 +13,7 @@ Seconds containing a clench, blink, big movement or poor contact are rejected.
 There is no clench / blink calibration: the stream adapts its detection thresholds to the
 user's quiet signal by itself, and Flappy's sensitivity is set in the game with + / -.
 
-Saves profiles/<name>.json (used by the viewer and the focus apps), appends
+Saves profiles/<name>.json (used by the focus apps), appends
 profiles/history.csv, and makes <name> the current user.
 """
 import math

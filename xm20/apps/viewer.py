@@ -1,44 +1,41 @@
 """
-xm20.py viewer - all-in-one live viewer for the XM20 (XMind20) EEG headband.
+xm20.py viewer - live view of the XM20 (XMind20) band: the raw EEG, the brainwave bands and a predicted state.
 
   python xm20.py viewer                # live from the band
   python xm20.py viewer --sim          # synthetic data, no band needed
   python xm20.py viewer --seconds 300  # stop by itself after 5 minutes
-  python xm20.py viewer --no-log       # don't append to the raw CSV files
+  python xm20.py viewer --log          # also append the raw data to data/raw/eeg.csv and esense.csv
 
-Panels
-  raw EEG (blink/clench markers)   spectrum 1-45 Hz        state / mood / prediction
-  relative band power              attention & meditation  device info, counters
-  derived indices                  device band powers
+Two graphs and an info panel
+  top     raw EEG, last 5 s (blue line = blink, red line = jaw clench)
+  bottom  delta / theta / alpha / beta / gamma: each band's share of the signal, last 60 s
+  right   predicted state and why, signal quality, the main band ratios, the band's own attention and
+          meditation scores, blinks, clenches, device
 
-Files
-  data/raw/eeg.csv       raw EEG, 256 rows/s                (appended live)
-  data/raw/esense.csv    attention, meditation, bands, 1/s   (appended live)
-  data/sessions/session_<date>.csv   one analysed row per second (written on close)
+No user, baseline or model. The predicted state comes from the raw EEG alone: contact and artifact checks,
+then the band ratios compared with this session's own quiet seconds (so it needs a 30 s warm-up).
+Nothing is saved unless --log is given.
 
-No user, profile or focus model: the viewer only shows what the band sends right now. State and mood
-labels are scored against this session's own last few minutes (after a 30 s warm-up).
-
-Caveat: one dry forehead electrode. Band ratios and labels are standard
-heuristics, not clinical measurements.
+Caveat: one dry forehead electrode. The bands and states are standard heuristics, not clinical measurements.
 """
 import collections
 import csv
 import os
 import queue
 import sys
+import textwrap
 import time
-from datetime import datetime
 
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
+from matplotlib.ticker import PercentFormatter
 
-from xm20.stream import XM20Stream, FS, BANDS
-from xm20.paths import SESSION_DIR, RAW_DIR
+from xm20.stream import XM20Stream, FS
+from xm20.paths import RAW_DIR
 
 SIM = "--sim" in sys.argv
-LOG = "--no-log" not in sys.argv
+LOG = "--log" in sys.argv
 SECONDS = None
 if "--seconds" in sys.argv:
     try:
@@ -47,24 +44,29 @@ if "--seconds" in sys.argv:
         pass
 
 BAND_DEFS = [("Delta", 1, 4), ("Theta", 4, 8), ("Alpha", 8, 13), ("Beta", 13, 30), ("Gamma", 30, 45)]
-BAND_COLORS = ["#6c5ce7", "#0984e3", "#00b894", "#fdcb6e", "#d63031"]
-HISTORY_S = 180
+BAND_COLORS = ["#6c5ce7", "#0984e3", "#00b894", "#e1a100", "#d63031"]
+RAW_S = 5                 # span of the EEG graph
+BANDS_S = 60              # span of the band graph
+STEP_S = 0.25             # refresh and analysis step
+HISTORY_S = 180           # how far back "this session's normal" reaches
 WARMUP_S = 30
-STALE_S = 3.0            # no samples for this long = connection lost
+SMOOTH_STEPS = 12         # the state reads the mean of the last ~3 s, not one noisy 2 s window
+HOLD_S = 2.0              # a new state must hold this long before it shows (contact and artifact show at once)
+STALE_S = 3.0             # no samples for this long = connection lost
 
-GREEN, ORANGE, RED, GREY, BLUE = "#00b894", "#e17055", "#d63031", "#636e72", "#0984e3"
+GREEN, ORANGE, RED, GREY, BLUE, PURPLE = "#00b894", "#e17055", "#d63031", "#636e72", "#0984e3", "#6c5ce7"
 STATE_COLORS = {
-    "focused": BLUE, "relaxed": GREEN, "eyes closed (alpha surge)": "#6c5ce7",
-    "drowsy": "#8e44ad", "tense": ORANGE, "neutral": GREY,
-    "movement / muscle artifact": ORANGE, "poor contact": RED, "no skin contact": RED,
+    "focused": BLUE, "relaxed": GREEN, "eyes closed": PURPLE, "drowsy": "#8e44ad", "tense": ORANGE,
+    "neutral": GREY, "movement / muscle": ORANGE, "poor contact": RED, "no skin contact": RED,
     "settling in": GREY, "warming up": GREY,
 }
+SHOW_AT_ONCE = ("no skin contact", "poor contact", "movement / muscle", "settling in", "warming up")
 
 try:
     plt.style.use("seaborn-v0_8-whitegrid")
 except OSError:
     pass
-plt.rcParams.update({"font.size": 10, "axes.titlesize": 11, "axes.titleweight": "bold"})
+plt.rcParams.update({"font.size": 10, "axes.titlesize": 12, "axes.titleweight": "bold"})
 
 
 def connection_state(stream, sim):
@@ -93,48 +95,36 @@ def connection_state(stream, sim):
 
 
 # ---------------------------------------------------------------- signal maths
-def spectrum(sig):
+def rel_bands(sig):
+    """Each band's share of the 1-45 Hz power in one window of raw EEG."""
     x = sig - sig.mean()
     X = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
     f = np.fft.rfftfreq(len(x), 1.0 / FS)
-    return f, X
-
-
-def rel_bands(f, X):
     tot = X[(f >= 1) & (f < 45)].sum() + 1e-9
     return {name: float(X[(f >= lo) & (f < hi)].sum() / tot) for name, lo, hi in BAND_DEFS}
 
 
-def zscore(value, history):
-    if len(history) < 20:
-        return 0.0
-    a = np.asarray(history, dtype=float)
-    sd = a.std()
-    return float((value - a.mean()) / sd) if sd > 1e-9 else 0.0
-
-
-def slope_per_s(times, values):
-    if len(values) < 10:
-        return 0.0
-    t = np.asarray(times) - times[0]
-    return float(np.polyfit(t, np.asarray(values, dtype=float), 1)[0])
+def rolling(values, n=4):
+    """Trailing mean over n steps (about 1 s), for a calmer band graph."""
+    a = np.asarray(values, dtype=float)
+    return a if len(a) < n else np.convolve(a, np.ones(n) / n, mode="valid")
 
 
 # ---------------------------------------------------------------- analysis
 class Analyzer:
+    """Band shares and ratios every step, and a predicted state from them. No user data of any kind."""
+    KEYS = ("relax", "engage", "drowsy", "tension", "Alpha")
+
     def __init__(self, stream: XM20Stream):
         self.s = stream
         self.t0 = time.time()
-        self.hist = collections.deque(maxlen=HISTORY_S * 4)
-        self.base = {k: collections.deque(maxlen=HISTORY_S * 4) for k in ("relax", "engage", "drowsy", "alpha", "tension")}
-        self.rows = []
-        self.last_row_t = 0
-        self.state = "warming up"
-        self.state_since = time.time()
+        n = int(HISTORY_S / STEP_S)
+        self.hist = collections.deque(maxlen=n)
+        self.base = {k: collections.deque(maxlen=n) for k in self.KEYS}   # smoothed values from quiet seconds
+        self.state, self.why = "warming up", ""
+        self.state_since = self.t0
+        self.cand, self.cand_since = None, self.t0
         self.state_time = collections.Counter()
-        self.mood = "-"
-        self.prediction = ""
-        self.eyes_closed_since = None
         self.markers = collections.deque(maxlen=60)
 
     def step(self):
@@ -149,110 +139,74 @@ class Analyzer:
             return None
         now = time.time()
         raw = np.array([v for _, v in list(s.raw)[-FS * 2:]], dtype=float)
-        f, X = spectrum(raw)
-        rb = rel_bands(f, X)
-        a, b, th, d, g = rb["Alpha"], rb["Beta"], rb["Theta"], rb["Delta"], rb["Gamma"]
-        m = {
-            "t": now,
-            "attention": s.latest.get("attention", 0),
-            "meditation": s.latest.get("meditation", 0),
-            "signal": s.latest.get("poorSignal", 200),
-            "relax": a / (b + 1e-6),
-            "engage": b / (a + th + 1e-6),
-            "drowsy": (th + d) / (a + b + 1e-6),
-            "tension": (b + g) / (a + th + 1e-6),
-            "alpha": a,
-            "p2p": float(raw[-FS // 2:].max() - raw[-FS // 2:].min()),
-            **rb,
-        }
+        rb = rel_bands(raw)
+        a, b, th, d, g = (rb[k] for k in ("Alpha", "Beta", "Theta", "Delta", "Gamma"))
+        m = {"t": now, "signal": s.latest.get("poorSignal", 200),
+             "relax": a / (b + 1e-6),                 # alpha/beta: up when calm
+             "engage": b / (a + th + 1e-6),           # beta/(alpha+theta): up when mentally busy
+             "drowsy": (th + d) / (a + b + 1e-6),     # slow waves against fast ones
+             "tension": (b + g) / (a + th + 1e-6),    # fast waves, which forehead muscle also produces
+             "p2p": float(raw[-FS // 2:].max() - raw[-FS // 2:].min()), **rb}
+        artifact = s.seconds_since_clench() < 1.5 or m["p2p"] > 600
+        m["artifact"] = artifact
         self.hist.append(m)
-        quiet = s.seconds_since_clench() > 2 and m["p2p"] < 600 and m["signal"] < 50
-        if quiet:
-            for k in self.base:
-                self.base[k].append(m[k])
-        self._classify(m, now)
-        self._predict(now)
-        if now - self.last_row_t >= 1.0:
-            self.last_row_t = now
-            self.rows.append({**{k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items() if k != "alpha"},
-                              "state": self.state, "mood": self.mood,
-                              "blink_rate": round(s.blink_rate(), 1), "clenches": s.clench_count})
-        return m, f, X
+        recent = [h for h in list(self.hist)[-SMOOTH_STEPS:] if not h["artifact"]] or [m]   # a clench is not "focus"
+        sm = {k: float(np.mean([h[k] for h in recent])) for k in self.KEYS}
+        if not artifact and m["signal"] < 50 and s.seconds_since_clench() > 2:
+            for k in self.KEYS:
+                self.base[k].append(sm[k])
+        self._classify(m, sm, now, artifact)
+        return m
 
-    def _classify(self, m, now):
-        s = self.s
-        warm = now - self.t0 > WARMUP_S
-        z = {k: zscore(m[k], self.base[k]) for k in self.base}       # against this session's quiet seconds
-        if m["signal"] >= 100:
-            new = "no skin contact"
-        elif m["signal"] >= 50:
-            new = "poor contact"
-        elif s.seconds_since_clench() < 1.5 or m["p2p"] > 600:
-            new = "movement / muscle artifact"
-        elif not warm:
+    def z(self, key, value):
+        a = np.asarray(self.base[key], dtype=float)
+        sd = a.std() if len(a) >= 20 else 0
+        return float((value - a.mean()) / sd) if sd > 1e-9 else 0.0
+
+    def _classify(self, m, sm, now, artifact):
+        sig = m["signal"]
+        if sig >= 100:
+            new, why = "no skin contact", f"signal {sig}/200: move the band onto bare forehead skin"
+        elif sig >= 50:
+            new, why = "poor contact", f"signal {sig}/200: press the band on, dampen the skin a little"
+        elif artifact:
+            new, why = "movement / muscle", "a jaw clench or big movement is swamping the EEG"
+        elif now - self.t0 < WARMUP_S or len(self.base["relax"]) < 20:
+            left = int(WARMUP_S - (now - self.t0)) + 1
             new = "settling in"
+            why = (f"learning this session's normal, {left} s left" if left > 0
+                   else "learning this session's normal: needs a few more quiet seconds")
         else:
-            eyes_closed_now = z["alpha"] > 1.5 and m["alpha"] > 0.3
-            if eyes_closed_now:
-                self.eyes_closed_since = self.eyes_closed_since or now
+            zs = {k: self.z(k, sm[k]) for k in self.KEYS}
+            if zs["Alpha"] > 1.5 and sm["Alpha"] > 0.25:
+                new, why = "eyes closed", (f"alpha is {sm['Alpha'] * 100:.0f}% of the signal, far above "
+                                           f"this session's normal ({zs['Alpha']:+.1f} SD)")
+            elif zs["drowsy"] > 1.0:
+                new, why = "drowsy", f"slow waves (theta, delta) up against alpha and beta ({zs['drowsy']:+.1f} SD)"
+            elif zs["engage"] > 0.8:
+                new, why = "focused", f"beta up against alpha and theta ({zs['engage']:+.1f} SD)"
+            elif zs["tension"] > 1.2:
+                new, why = "tense", f"beta and gamma high ({zs['tension']:+.1f} SD): often forehead or jaw muscle"
+            elif zs["relax"] > 0.8:
+                new, why = "relaxed", f"alpha up against beta ({zs['relax']:+.1f} SD)"
             else:
-                self.eyes_closed_since = None
-            if self.eyes_closed_since and now - self.eyes_closed_since > 2:
-                new = "eyes closed (alpha surge)"
-            elif z["drowsy"] > 0.8 and m["attention"] < 45:
-                new = "drowsy"
-            elif z["engage"] > 0.7 and m["attention"] >= 50:
-                new = "focused"
-            elif z["tension"] > 0.9 and s.blink_rate() > 20:
-                new = "tense"
-            elif z["relax"] > 0.7 or m["meditation"] >= 60:
-                new = "relaxed"
-            else:
-                new = "neutral"
-            arousal = 0.5 * z["engage"] + 0.5 * (m["attention"] - 50) / 25
-            calm = 0.5 * z["relax"] + 0.5 * (m["meditation"] - 50) / 25
-            self.mood = ("calm" if calm > 0.2 else "tense" if calm < -0.2 else "even") + " & " + \
-                        ("alert" if arousal > 0.2 else "tired" if arousal < -0.2 else "steady")
-        if new != self.state:
+                new, why = "neutral", "no band stands out from this session's normal"
+        if new != self.cand:
+            self.cand, self.cand_since = new, now
+        if new != self.state and (new in SHOW_AT_ONCE or self.state in SHOW_AT_ONCE
+                                  or now - self.cand_since >= HOLD_S):
             self.state_time[self.state] += now - self.state_since
             self.state, self.state_since = new, now
+        if new == self.state:
+            self.why = why
 
-    def _predict(self, now):
-        recent = [h for h in self.hist if now - h["t"] <= 30]
-        if len(recent) < 20:
-            self.prediction = "collecting trend data"
-            return
-        ts = [h["t"] for h in recent]
-        parts = []
-        for key, label in (("attention", "Attention"), ("meditation", "Meditation")):
-            vals = [h[key] for h in recent]
-            k = slope_per_s(ts, vals)
-            proj = int(min(100, max(0, vals[-1] + k * 15)))
-            arrow = "rising" if k > 0.25 else "falling" if k < -0.25 else "steady"
-            parts.append(f"{label} {arrow}: {vals[-1]} -> ~{proj} in 15 s")
-        rz = slope_per_s(ts, [h["relax"] for h in recent])
-        if rz > 0.01:
-            parts.append("alpha/beta climbing: winding down")
-        elif rz < -0.01:
-            parts.append("alpha/beta dropping: gearing up")
-        self.prediction = "\n".join(parts)
-
-    def save(self):
+    def close(self):
         self.state_time[self.state] += time.time() - self.state_since
-        if not self.rows:
-            return None
-        os.makedirs(SESSION_DIR, exist_ok=True)
-        name = os.path.join(SESSION_DIR, f"session_{datetime.now():%Y%m%d_%H%M%S}.csv")
-        with open(name, "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=list(self.rows[0].keys()))
-            w.writeheader()
-            w.writerows(self.rows)
-        return name
 
 
-# ---------------------------------------------------------------- live CSV logging
+# ---------------------------------------------------------------- optional CSV logging (--log)
 class Logger:
-    """Appends every raw sample and every per-second summary to CSV as they arrive."""
+    """Appends every raw sample and every eSense packet to CSV as they arrive."""
 
     def __init__(self, stream: XM20Stream):
         os.makedirs(RAW_DIR, exist_ok=True)
@@ -284,7 +238,7 @@ class Logger:
         self.es_f.close()
 
 
-# ---------------------------------------------------------------- dashboard
+# ---------------------------------------------------------------- window
 def main():
     stream = XM20Stream(sim=SIM).start()
     an = Analyzer(stream)
@@ -292,69 +246,42 @@ def main():
     t_end = time.time() + SECONDS if SECONDS else None
 
     plt.ion()
-    fig = plt.figure(figsize=(15, 9.5), facecolor="#f7f8fa")
+    fig = plt.figure(figsize=(14, 8), facecolor="#f7f8fa")
     fig.canvas.manager.set_window_title("XM20 viewer" + (" (simulation)" if SIM else ""))
-    banner = fig.text(0.5, 0.965, "starting...", ha="center", va="center", fontsize=14, weight="bold", color="white",
+    banner = fig.text(0.5, 0.955, "starting...", ha="center", va="center", fontsize=14, weight="bold", color="white",
                       bbox=dict(boxstyle="round,pad=0.5", facecolor=GREY, edgecolor="none"))
-    gs = GridSpec(3, 3, figure=fig, width_ratios=[2, 1.3, 1.3], hspace=0.5, wspace=0.3,
-                  top=0.90, bottom=0.07, left=0.05, right=0.98)
-    ax_raw = fig.add_subplot(gs[0, 0:2])
-    ax_spec = fig.add_subplot(gs[0, 2])
+    gs = GridSpec(2, 2, figure=fig, width_ratios=[2.4, 1], hspace=0.32, wspace=0.08,
+                  top=0.89, bottom=0.07, left=0.06, right=0.98)
+    ax_raw = fig.add_subplot(gs[0, 0])
     ax_bands = fig.add_subplot(gs[1, 0])
-    ax_am = fig.add_subplot(gs[1, 1])
-    ax_txt = fig.add_subplot(gs[1:, 2])
-    ax_idx = fig.add_subplot(gs[2, 0])
-    ax_dev = fig.add_subplot(gs[2, 1])
+    ax_txt = fig.add_subplot(gs[:, 1])
     ax_txt.axis("off")
 
     (l_raw,) = ax_raw.plot([], [], lw=0.7, color="#2d3436")
-    ax_raw.set_title("Raw EEG, last 5 s   (blue = blink, red = clench)")
-    ax_raw.set_xticks([])
-    sig_text = ax_raw.text(0.99, 0.95, "", transform=ax_raw.transAxes, ha="right", va="top", fontsize=9)
-
-    (l_spec,) = ax_spec.plot([], [], color="#0984e3")
-    ax_spec.set_title("Spectrum 1-45 Hz")
-    ax_spec.set_xlim(1, 45)
-    ax_spec.set_xlabel("Hz")
-    ax_spec.set_yticks([])
-    for i, (name, lo, hi) in enumerate(BAND_DEFS):
-        ax_spec.axvspan(lo, hi, alpha=0.07, color=BAND_COLORS[i])
-
-    bars = ax_bands.bar([b[0] for b in BAND_DEFS], [0] * 5, color=BAND_COLORS)
-    ax_bands.set_ylim(0, 1)
-    ax_bands.set_title("Relative band power (computed from raw)")
-    bar_labels = [ax_bands.text(i, 0.02, "", ha="center", fontsize=9) for i in range(5)]
-
-    (l_att,) = ax_am.plot([], [], color="#d63031", label="attention")
-    (l_med,) = ax_am.plot([], [], color="#00b894", label="meditation")
-    ax_am.set_ylim(0, 100)
-    ax_am.set_xlim(-HISTORY_S, 0)
-    ax_am.set_title("Attention & meditation, last 3 min")
-    ax_am.legend(loc="upper left", fontsize=8)
-    ax_am.grid(alpha=0.2)
-
-    (l_relax,) = ax_idx.plot([], [], color="#6c5ce7", label="alpha/beta (relax)")
-    (l_eng,) = ax_idx.plot([], [], color="#e17055", label="engagement")
-    (l_dro,) = ax_idx.plot([], [], color="#636e72", label="drowsiness")
-    ax_idx.set_xlim(-HISTORY_S, 0)
-    ax_idx.set_title("Derived indices, last 3 min")
-    ax_idx.set_xlabel("seconds ago")
-    ax_idx.legend(loc="upper left", fontsize=8)
-    ax_idx.grid(alpha=0.2)
-
-    dev_bars = ax_dev.bar(range(8), [1] * 8, color="#74b9ff")
-    ax_dev.set_xticks(range(8))
-    ax_dev.set_xticklabels(["δ", "θ", "αl", "αh", "βl", "βh", "γl", "γm"])
-    ax_dev.set_yscale("log")
-    ax_dev.set_ylim(1e3, 1e7)
-    ax_dev.set_title("Band powers reported by the band (log)")
-
-    state_txt = ax_txt.text(0, 1, "", va="top", ha="left", fontsize=15, weight="bold", transform=ax_txt.transAxes)
-    mood_txt = ax_txt.text(0, 0.93, "", va="top", ha="left", fontsize=11, color=GREY, transform=ax_txt.transAxes)
-    nums_txt = ax_txt.text(0, 0.86, "", va="top", ha="left", fontsize=20, weight="bold", transform=ax_txt.transAxes)
-    txt = ax_txt.text(0, 0.76, "", va="top", ha="left", fontsize=10, family="monospace", transform=ax_txt.transAxes)
+    ax_raw.set_title(f"EEG, last {RAW_S} s   (blue = blink, red = jaw clench)", loc="left")
+    ax_raw.set_xlim(-RAW_S, 0)
+    ax_raw.set_ylabel("raw (device units)")
     nodata = ax_raw.text(0.5, 0.5, "", ha="center", va="center", fontsize=13, color=GREY, transform=ax_raw.transAxes)
     marker_lines = []
+
+    band_lines = [ax_bands.plot([], [], color=c, lw=1.8, label=name)[0] for (name, _, _), c in zip(BAND_DEFS, BAND_COLORS)]
+    ax_bands.set_title(f"Brainwave bands, last {BANDS_S} s", loc="left")
+    ax_bands.set_xlim(-BANDS_S, 0)
+    ax_bands.set_xlabel("seconds ago")
+    ax_bands.set_ylabel("share of the signal")
+    ax_bands.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    legend = ax_bands.legend(loc="lower right", bbox_to_anchor=(1.0, 1.0), fontsize=9.5, ncol=5, frameon=False,
+                             handlelength=1.4, columnspacing=1.2)
+
+    kw = dict(transform=ax_txt.transAxes, ha="left", va="top")
+    ax_txt.text(0.02, 1.0, "Predicted state:", fontsize=12, color=GREY, **kw)
+    state_txt = ax_txt.text(0.02, 0.955, "", fontsize=24, weight="bold", **kw)
+    why_txt = ax_txt.text(0.02, 0.875, "", fontsize=10, color=GREY, **kw)
+    info_txt = ax_txt.text(0.02, 0.72, "", fontsize=10.5, family="monospace", **kw)
+    ax_txt.text(0.02, 0.0, "One forehead channel. States compare the bands with this\n"
+                           "session only, not with you on other days. Try closing\n"
+                           "your eyes for 10 s and watch alpha rise.",
+                fontsize=8.5, color=GREY, transform=ax_txt.transAxes, ha="left", va="bottom")
 
     try:
         while plt.fignum_exists(fig.number) and (t_end is None or time.time() < t_end):
@@ -362,23 +289,23 @@ def main():
             banner.set_text(label)
             banner.get_bbox_patch().set_facecolor(colour)
             fig.canvas.manager.set_window_title(f"XM20 viewer  [{label.split('  ')[0]}]")
-            res = an.step() if connected else None
-            if not res:
+            m = an.step() if connected else None
+            if not m:
                 nodata.set_text("no data yet" if not stream.raw else "")
                 if not connected:
-                    state_txt.set_text("NOT CONNECTED" if "LOST" not in label else "CONNECTION LOST")
-                    state_txt.set_color(RED if "LOST" in label else GREY)
-                    mood_txt.set_text(stream.status)
+                    lost = "LOST" in label
+                    state_txt.set_text("CONNECTION LOST" if lost else "NOT CONNECTED")
+                    state_txt.set_color(RED if lost else GREY)
+                    why_txt.set_text(stream.status)
                     di = stream.device_info
-                    txt.set_text("\n".join([
-                        "",
+                    info_txt.set_text("\n".join([
                         "Checklist:",
                         "  1. Band switched on (light blinking)",
                         "  2. XNeuro app closed / disconnected",
                         "  3. No other XM20 program running",
                         "  4. Band within a few metres",
                         "",
-                        f"Last device: {di.get('manufacturer','-')} {di.get('model','')}",
+                        f"Last device: {di.get('manufacturer', '-')} {di.get('model', '')}",
                         f"Samples so far: {stream.samples}",
                         "",
                         "Reconnects automatically.",
@@ -387,102 +314,73 @@ def main():
             else:
                 l_raw.set_color("#2d3436")
                 nodata.set_text("")
-                m, f, X = res
                 now = time.time()
-                raw = list(stream.raw)[-FS * 5:]
+
+                raw = list(stream.raw)[-FS * RAW_S:]
+                ts = [t - now for t, _ in raw]
                 ys = [v for _, v in raw]
-                l_raw.set_data(range(len(ys)), ys)
-                ax_raw.set_xlim(0, FS * 5)
-                lo, hi = min(ys), max(ys)
-                ax_raw.set_ylim(lo - 20, hi + 20)
+                l_raw.set_data(ts, ys)
+                ax_raw.set_ylim(min(ys) - 20, max(ys) + 20)
                 for ml in marker_lines:
                     ml.remove()
                 marker_lines.clear()
-                t_first = raw[0][0]
                 for mt, kind in an.markers:
-                    if mt >= t_first:
-                        marker_lines.append(ax_raw.axvline((mt - t_first) * FS,
-                                            color="#0984e3" if kind == "blink" else "#d63031", alpha=0.6, lw=1.5))
-                sig = m["signal"]
-                sigtxt = "signal: good" if sig == 0 else f"signal: ok ({sig})" if sig < 50 else f"signal: POOR ({sig})" if sig < 200 else "OFF SKIN"
-                sig_text.set_text(sigtxt)
-                sig_text.set_color("#00b894" if sig == 0 else "#e17055" if sig < 50 else "#d63031")
+                    if mt >= now - RAW_S:
+                        marker_lines.append(ax_raw.axvline(mt - now, color=BLUE if kind == "blink" else RED,
+                                                           alpha=0.6, lw=1.5))
 
-                sel = (f >= 1) & (f <= 45)
-                l_spec.set_data(f[sel], X[sel])
-                ax_spec.set_ylim(0, max(X[sel].max() * 1.1, 1))
+                hist = [h for h in an.hist if h["t"] >= now - BANDS_S]
+                ago = np.array([h["t"] - now for h in hist])
+                top = 0.2
                 for i, (name, _, _) in enumerate(BAND_DEFS):
-                    bars[i].set_height(m[name])
-                    bar_labels[i].set_text(f"{m[name]*100:.0f}%")
-                    bar_labels[i].set_y(m[name] + 0.02)
+                    vals = rolling([h[name] for h in hist])
+                    band_lines[i].set_data(ago[len(ago) - len(vals):], vals)
+                    top = max(top, float(vals.max()) if len(vals) else 0)
+                    legend.get_texts()[i].set_text(f"{name} {m[name] * 100:.0f}%")
+                ax_bands.set_ylim(0, min(1.0, top * 1.25))
 
-                hist = list(an.hist)
-                ago = [h["t"] - now for h in hist]
-                l_att.set_data(ago, [h["attention"] for h in hist])
-                l_med.set_data(ago, [h["meditation"] for h in hist])
-                l_relax.set_data(ago, [h["relax"] for h in hist])
-                l_eng.set_data(ago, [h["engage"] for h in hist])
-                l_dro.set_data(ago, [h["drowsy"] for h in hist])
-                mx = max([max(h["relax"], h["engage"], h["drowsy"]) for h in hist] + [1])
-                ax_idx.set_ylim(0, mx * 1.1)
-
-                dev = stream.latest
-                for i, k in enumerate(BANDS):
-                    dev_bars[i].set_height(max(dev.get(k, 1), 1))
-
-                di = stream.device_info
-                elapsed = int(now - an.t0)
                 st = an.state
-                st_label = st.upper()
-                if st == "settling in":
-                    st_label += f"  {max(0, int(WARMUP_S - elapsed))} s"
-                state_txt.set_text(st_label)
+                state_txt.set_text(st.upper())
                 state_txt.set_color(STATE_COLORS.get(st, GREY))
-                mood_txt.set_text(f"mood: {an.mood}" if an.mood != "-" else "mood: (after warm-up)")
-                nums_txt.set_text(f"{m['attention']:>3}  {m['meditation']:>3}")
-                ax_am.set_title(f"Attention {m['attention']}   Meditation {m['meditation']}   (last 3 min)")
-                lines_txt = [
-                    "attention   meditation",
+                why_txt.set_text(textwrap.fill(an.why, 48))
+                sig = m["signal"]
+                sig_word = "good" if sig == 0 else f"ok ({sig}/200)" if sig < 50 else f"POOR ({sig}/200)"
+                dominant = max(BAND_DEFS, key=lambda b: m[b[0]])[0]
+                elapsed = int(now - an.t0)
+                di = stream.device_info
+                info_txt.set_text("\n".join([
+                    f"Signal       {sig_word}",
+                    f"Strongest    {dominant}",
+                    f"Alpha/beta   {m['relax']:5.2f}   calm when high",
+                    f"Engagement   {m['engage']:5.2f}   beta/(alpha+theta)",
                     "",
-                    f"alpha/beta {m['relax']:.2f}   engagement {m['engage']:.2f}",
-                    f"drowsiness {m['drowsy']:.2f}   tension    {m['tension']:.2f}",
+                    "Band's own scores",
+                    f"Attention    {stream.latest.get('attention', 0):>5}",
+                    f"Meditation   {stream.latest.get('meditation', 0):>5}",
                     "",
-                    f"blinks   {stream.blink_count:>4}  ({stream.blink_rate():.0f}/min)",
-                    f"clenches {stream.clench_count:>4}  meter {stream.clench_level:.2f}",
+                    f"Blinks       {stream.blink_count:>5}   {stream.blink_rate():.0f}/min",
+                    f"Clenches     {stream.clench_count:>5}",
                     "",
-                    "Next 15 s:",
-                    an.prediction,
-                    "",
-                    f"{di.get('manufacturer','?')} {di.get('model','')}  fw {di.get('firmware','?')}",
-                    f"run {elapsed//60:02d}:{elapsed%60:02d}   {stream.samples} samples",
-                    f"logging {'on' if LOG else 'off'}",
-                    "",
-                    "One forehead channel, raw device data.",
-                    "Labels compare against this session.",
-                    "Try closing your eyes for 10 s.",
-                ]
-                txt.set_text("\n".join(lines_txt))
+                    f"Running      {elapsed // 60:02d}:{elapsed % 60:02d}",
+                    f"Device       {di.get('manufacturer', '?')} {di.get('model', '')}",
+                    f"Firmware     {di.get('firmware', '?')}",
+                    f"Logging      {'on: data/raw/' if LOG else 'off'}",
+                ]))
             fig.canvas.draw_idle()
             fig.canvas.flush_events()
-            plt.pause(0.25)
+            plt.pause(STEP_S)
     except KeyboardInterrupt:
         pass
     finally:
         stream.stop()
         if logger:
             logger.close()
-        name = an.save()
+        an.close()
         total = sum(an.state_time.values()) or 1
-        print("\nSession summary")
+        print("\nTime per predicted state")
         for st, secs in an.state_time.most_common():
-            print(f"  {st:36} {secs/total*100:5.1f}%  ({int(secs)} s)")
-        if an.rows:
-            att = np.mean([r["attention"] for r in an.rows])
-            med = np.mean([r["meditation"] for r in an.rows])
-            print(f"  mean attention {att:.0f}, mean meditation {med:.0f}, "
-                  f"blinks {stream.blink_count}, clenches {stream.clench_count}, samples {stream.samples}")
-        if name:
-            print(f"Saved {name}")
+            print(f"  {st:20} {secs / total * 100:5.1f}%  ({int(secs)} s)")
+        print(f"  blinks {stream.blink_count}, clenches {stream.clench_count}, samples {stream.samples}")
         if LOG:
             print("Raw data appended to data/raw/eeg.csv and esense.csv")
 

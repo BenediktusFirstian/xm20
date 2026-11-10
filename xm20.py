@@ -5,7 +5,7 @@ xm20.py - entry point for the XM20 EEG headband toolkit.  Run from the repositor
   python xm20.py collect              collect FOCUS / RELAX data and train the user's SVM (~2.5 min)
   python xm20.py focus                live focus level: deep focus / focused / distracted / much distracted
   python xm20.py focus --report       print today's focus log summary
-  python xm20.py viewer               all-in-one live dashboard
+  python xm20.py viewer               live EEG, brainwave bands and predicted state
   python xm20.py flappy               clench-controlled Flappy Bird
   python xm20.py drone                fly a drone through rings with your focus level
   python xm20.py adapt                adapt screen warmth and sound to sustained focus changes
