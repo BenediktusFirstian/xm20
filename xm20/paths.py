@@ -9,6 +9,7 @@ FOCUS_LOG_DIR = os.path.join(DATA_DIR, "focus_log")     # per-second live focus 
 SESSION_DIR = os.path.join(DATA_DIR, "sessions")        # viewer session summaries
 RAW_DIR = os.path.join(DATA_DIR, "raw")                 # raw EEG / esense CSV appends, scan logs
 MODEL_DIR = os.path.join(ROOT, "models")                # trained focus SVMs per user
+SOUNDS_DIR = os.path.join(ROOT, "sounds")               # optional user WAVs for adapt (e.g. sounds/rain.wav)
 
 
 def ensure_dirs():

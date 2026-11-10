@@ -8,6 +8,7 @@ xm20.py adapt - Adaptive Focus Environment: gently adapts the room to a SUSTAINE
   python xm20.py adapt --simulate-score spec    # one scenario: dip, spec, flicker, flicker-exit, bad-signal,
                                                 #   signal-lost-while-low, cycles, noisy
   python xm20.py adapt --seconds 600            # stop by itself after 10 min
+  python xm20.py adapt --no-sound               # no audio; --dry-run touches nothing at all
 
 Where the focus number comes from
   The same per-second estimate the focus app and the drone use, from the person's own data
@@ -25,14 +26,21 @@ What it reacts to (all numbers in CONFIG below)
                  stuck warm
   * bad signal : invalid for 30 s -> UNKNOWN (nothing changes); UNKNOWN for 5 min -> back to the default environment
 
-Build phase 1-2: no screen or sound is touched yet. Every change the app WOULD make is printed and logged as a
-dry-run action; the screen and sound actuators come next and will sit behind the same decision code, so the
-action log stays the same with or without --dry-run.
+What it changes (build phase 3, first half)
+  * sound  : REAL. A soundscape plays all session (xm20/soundscape.py): brown noise 0.20 by default, an
+             equal-power 20 s crossfade to pink noise 0.25 (or a WAV such as sounds/rain.wav) on LOW_FOCUS. Only this
+             app's own volume, capped at 0.5. It fades out on exit, Ctrl+C, SIGTERM or a crash.
+  * screen : still a dry run; its backend comes next behind the same Environment.apply()/reset().
+  --dry-run touches nothing and --no-sound keeps quiet; either way the action log has the same rows, each marked
+  with whether it really happened.
+
+  python xm20.py adapt --sound-test [FADE_S]    # hear both soundscapes and the crossfades, then exit
 
 Log: data/adapt.db (SQLite): windows (one row per second), states, actions, self_reports, sessions.
 """
 import argparse
 import collections
+import copy
 import json
 import math
 import os
@@ -61,7 +69,7 @@ CONFIG = {
         "low_focus": {"kelvin": 4500, "sound": "pink_noise", "volume": 0.25},
     },
     "state_env": {"FOCUSED": "default", "NEUTRAL": "default", "LOW_FOCUS": "low_focus"},
-    "transitions": {"screen_s": 90, "sound_crossfade_s": 20},
+    "transitions": {"screen_s": 90, "sound_crossfade_s": 20, "sound_fade_in_s": 5, "sound_fade_out_s": 1},
     "limits": {"min_kelvin": 3400, "max_volume": 0.5},
 }
 
@@ -236,34 +244,65 @@ class Adapter:
 
 # ------------------------------------------------------------------------------------------------ environment
 def describe_change(cfg, frm, to):
+    from xm20.soundscape import label
     a, b = cfg["environments"][frm], cfg["environments"][to]
     k = max(b["kelvin"], cfg["limits"]["min_kelvin"])
     v = min(b["volume"], cfg["limits"]["max_volume"])
     tr = cfg["transitions"]
-    return (f"screen {a['kelvin']} K -> {k} K over {tr['screen_s']} s, "
-            f"sound {a['sound']} {a['volume']:.2f} -> {b['sound']} {v:.2f} (crossfade {tr['sound_crossfade_s']} s)")
+    return (f"screen {a['kelvin']} K -> {k} K over {tr['screen_s']} s, sound {label(a['sound'])} {a['volume']:.2f} "
+            f"-> {label(b['sound'])} {v:.2f} (crossfade {tr['sound_crossfade_s']} s)")
 
 
-class DryRunEnvironment:
-    """Records what the screen and sound WOULD do. Phase 3 adds real backends with the same apply()/reset()."""
+class Environment:
+    """Puts an environment on the actuators. Each actuator is real or a dry run, and the log rows are the same either
+    way: [(actuator, from_value, to_value, dry_run)]. Sound is real when a SoundPlayer is given; the screen is always
+    a dry run until its backend lands."""
 
-    dry_run = True
-
-    def __init__(self, cfg):
+    def __init__(self, cfg, sound=None):
         self.cfg = cfg
         self.env = DEFAULT_ENV
+        self.sound = sound
+
+    @property
+    def dry_run(self):
+        return self.sound is None              # True while nothing at all is touched
+
+    def _target(self, env):
+        e = self.cfg["environments"][env]
+        return max(e["kelvin"], self.cfg["limits"]["min_kelvin"]), e["sound"], min(e["volume"], self.cfg["limits"]["max_volume"])
+
+    def _sound_label(self, env):
+        from xm20.soundscape import label
+        _, name, vol = self._target(env)
+        return f"{label(name)} {vol:.2f}"
+
+    def start(self):
+        """Session start: the default soundscape fades in. The screen is assumed to be at its default."""
+        _, name, vol = self._target(DEFAULT_ENV)
+        if self.sound:
+            self.sound.play(name, vol, self.cfg["transitions"]["sound_fade_in_s"])
+        return [("sound", "off", self._sound_label(DEFAULT_ENV), self.sound is None)]
 
     def apply(self, env):
-        """Returns [(actuator, from_value, to_value)] for the log."""
-        a, b = self.cfg["environments"][self.env], self.cfg["environments"][env]
-        k = max(b["kelvin"], self.cfg["limits"]["min_kelvin"])
-        v = min(b["volume"], self.cfg["limits"]["max_volume"])
+        k0 = self._target(self.env)[0]
+        k, name, vol = self._target(env)
+        rows = [("screen", f"{k0} K", f"{k} K", True),
+                ("sound", self._sound_label(self.env), self._sound_label(env), self.sound is None)]
+        if self.sound:
+            self.sound.play(name, vol, self.cfg["transitions"]["sound_crossfade_s"])
         self.env = env
-        return [("screen", f"{a['kelvin']} K", f"{k} K"),
-                ("sound", f"{a['sound']} {a['volume']:.2f}", f"{b['sound']} {v:.2f}")]
+        return rows
 
     def reset(self):
+        """Session end (also on Ctrl+C, SIGTERM or a crash): screen back to default, sound faded out and closed."""
+        rows = []
+        if self.env != DEFAULT_ENV:
+            rows.append(("screen", f"{self._target(self.env)[0]} K", f"{self._target(DEFAULT_ENV)[0]} K", True))
+        rows.append(("sound", self._sound_label(self.env), "off", self.sound is None))
+        if self.sound:
+            self.sound.stop(self.cfg["transitions"]["sound_fade_out_s"])
         self.env = DEFAULT_ENV
+        return rows
 
 
 # ------------------------------------------------------------------------------------------------ log
@@ -306,10 +345,14 @@ class SessionLog:
         self.db.execute("INSERT INTO states VALUES (?,?,?,?,?,?)", (t, self.session, frm, to, reason, smooth))
         self.db.commit()
 
-    def action(self, t, actuator, frm, to, reason):
+    def action(self, t, actuator, frm, to, reason, dry_run):
         self.db.execute("INSERT INTO actions VALUES (?,?,?,?,?,?,?)",
-                        (t, self.session, actuator, frm, to, reason, self.dry_run))
+                        (t, self.session, actuator, frm, to, reason, int(dry_run)))
         self.db.commit()
+
+    def actions(self, t, rows, reason):
+        for actuator, frm, to, dry in rows:
+            self.action(t, actuator, frm, to, reason, dry)
 
     def close(self):
         try:
@@ -446,15 +489,24 @@ def run_live(args, cfg=CONFIG):
     print(f"  {info.replace(' · ', ' | ')}")
     if not own:
         print("  !! No baseline or focus model for this name: the band's attention score is a weak stand-in.")
-    print("  DRY RUN: screen and sound are not touched yet (build phase 1-2); changes are printed and logged.")
+    sound = None if args.dry_run or args.no_sound else open_sound(cfg)
+    env = Environment(cfg, sound)
+    d = cfg["environments"][DEFAULT_ENV]
+    if sound:
+        print(f"  SOUND: on ({sound.device()}): {env._sound_label(DEFAULT_ENV)}, fading in. "
+              f"This app's own volume only (cap {cfg['limits']['max_volume']}).")
+    else:
+        print("  SOUND: dry run (" + ("--dry-run" if args.dry_run else "--no-sound" if args.no_sound else "no audio")
+              + "): changes are printed and logged only.")
+    print(f"  SCREEN: dry run (backend not built yet): stays at {d['kelvin']} K.")
     print(f"  dwell {mmss(cfg['dwell_s'])}, cooldown {mmss(cfg['cooldown_s'])}, "
           f"max {cfg['max_changes_per_hour']} changes/hour, smoothing {cfg['smoothing_tau_s']:.0f} s")
     print(f"  log: {DB_PATH}    Ctrl+C to stop\n")
 
     stream = XM20Stream(sim=args.sim).start()
-    env = DryRunEnvironment(cfg)
     log = SessionLog(DB_PATH, user, clf.source, env.dry_run, args.sim, cfg)
     t0 = time.time()
+    log.actions(t0, env.start(), "session start")
     ad = Adapter(cfg, t0)
     stopping = {"flag": False}
 
@@ -491,9 +543,11 @@ def run_live(args, cfg=CONFIG):
                 print(f"{stamp}  state  {a} -> {b}   ({why})")
             if action:
                 t, a, b, why = action
-                for actuator, fv, tv in env.apply(b):
-                    log.action(t, actuator, fv, tv, why)
-                print(f"{stamp}  ACTION {a} -> {b}{'  [dry run]' if env.dry_run else ''}: {describe_change(cfg, a, b)}")
+                rows = env.apply(b)
+                log.actions(t, rows, why)
+                dry = [r[0] for r in rows if r[3]]
+                print(f"{stamp}  ACTION {a} -> {b}: {describe_change(cfg, a, b)}"
+                      + (f"  [dry run: {', '.join(dry)}]" if dry else ""))
             if now - last_print >= 15:
                 last_print = now
                 s = ad.sm.smooth
@@ -513,20 +567,77 @@ def run_live(args, cfg=CONFIG):
     except KeyboardInterrupt:
         pass
     finally:
-        env.reset()
-        stream.stop()
-        log.close()
+        try:
+            log.actions(time.time(), env.reset(), "session end")
+        finally:
+            stream.stop()
+            log.close()
         print(f"\nstopped after {mmss(time.time() - t0)}; {n_valid}/{n_total} clean seconds; "
-              f"environment reset to default. Log: {DB_PATH} (session {log.session})")
+              f"environment reset to default, sound off. Log: {DB_PATH} (session {log.session})")
+
+
+def open_sound(cfg):
+    """SoundPlayer with every environment's sound loaded, or None (with the reason printed) if audio is unavailable."""
+    try:
+        from xm20.soundscape import SoundPlayer
+        player = SoundPlayer(cfg["limits"]["max_volume"])
+        for e in cfg["environments"].values():
+            player.preload(e["sound"])          # a missing WAV fails here, before anything plays
+        return player.start()
+    except Exception as e:
+        print(f"  !! sound unavailable: {e}")
+        return None
+
+
+def sound_test(cfg, fade_s):
+    """Play the two soundscapes and the crossfades between them, with shorter fades, then stop."""
+    player = open_sound(cfg)
+    if not player:
+        return 1
+    env = Environment(cfg, player)
+    low = cfg["state_env"][LOW]
+    t0 = time.time()
+
+    def hold(seconds, what):
+        print(f"  {mmss(time.time() - t0)}  {what}")
+        end = time.time() + seconds
+        while time.time() < end:
+            time.sleep(min(2.0, max(0.0, end - time.time())))
+            lv = "  ".join(f"{k} {v:.2f}" for k, v in player.mixer.level().items())
+            print(f"         {lv or 'silent'}")
+
+    print(f"Sound test on {player.device()}: crossfades of {fade_s:g} s (live adapt uses "
+          f"{cfg['transitions']['sound_crossfade_s']} s). Ctrl+C to stop.")
+    try:
+        env.start()
+        hold(cfg["transitions"]["sound_fade_in_s"] + 5, f"default: {env._sound_label(DEFAULT_ENV)}, fading in")
+        cfg_fade = cfg["transitions"]["sound_crossfade_s"]
+        cfg["transitions"]["sound_crossfade_s"] = fade_s
+        try:
+            env.apply(low)
+            hold(fade_s + 6, f"-> {low}: {env._sound_label(low)}, equal-power crossfade")
+            env.apply(DEFAULT_ENV)
+            hold(fade_s + 4, f"-> default: {env._sound_label(DEFAULT_ENV)}")
+        finally:
+            cfg["transitions"]["sound_crossfade_s"] = cfg_fade
+    except KeyboardInterrupt:
+        pass
+    finally:
+        env.reset()
+    print(f"  {mmss(time.time() - t0)}  stopped" + (f" ({player.underruns} audio underruns)" if player.underruns else ""))
+    return 0
 
 
 # ------------------------------------------------------------------------------------------------ CLI
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="xm20.py adapt", description="Adaptive focus environment (dry run for now)")
+    ap = argparse.ArgumentParser(prog="xm20.py adapt", description="Adaptive focus environment")
     ap.add_argument("--user", help="whose focus model / baseline to use (default: last user)")
     ap.add_argument("--sim", action="store_true", help="fake band instead of the real one")
     ap.add_argument("--sim-period", type=float, default=480, help="with --sim: seconds per focus / relax phase")
-    ap.add_argument("--dry-run", action="store_true", help="log intended changes only (always on in this phase)")
+    ap.add_argument("--dry-run", action="store_true", help="touch nothing: log the intended changes only")
+    ap.add_argument("--no-sound", action="store_true", help="no audio (sound changes are logged as a dry run)")
+    ap.add_argument("--sound-test", nargs="?", type=float, const=6.0, metavar="FADE_S",
+                    help="play both soundscapes and the crossfades between them (default 6 s fades), then exit")
     ap.add_argument("--simulate-score", nargs="?", const="all", metavar="SCENARIO",
                     help="run scripted scenarios through the state machine instantly: "
                          + ", ".join(SCENARIOS) + " or all")
@@ -539,6 +650,8 @@ def main(argv=None):
         if bad:
             ap.error(f"unknown scenario {bad[0]!r}; choose from {', '.join(SCENARIOS)}")
         return 0 if simulate(names) else 1
+    if args.sound_test is not None:
+        return sound_test(copy.deepcopy(CONFIG), args.sound_test)
     run_live(args)
     return 0
 

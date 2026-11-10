@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from xm20.apps.adapt import (CONFIG, SCENARIOS, Adapter, DryRunEnvironment, FocusStateMachine, LOW, NEUTRAL,
+from xm20.apps.adapt import (CONFIG, SCENARIOS, Adapter, Environment, FocusStateMachine, LOW, NEUTRAL,
                              FOCUSED, UNKNOWN, max_per_hour, run_series, scenario_series)
 
 
@@ -153,14 +153,56 @@ class BadSignal(unittest.TestCase):
         self.assertEqual(ad.sm.state, FOCUSED)
 
 
-class DryRun(unittest.TestCase):
+class FakeSound:
+    def __init__(self):
+        self.calls = []
+
+    def play(self, name, volume, fade_s):
+        self.calls.append(("play", name, volume, fade_s))
+
+    def stop(self, fade_s=0.5):
+        self.calls.append(("stop", fade_s))
+
+
+class EnvironmentRows(unittest.TestCase):
     def test_limits_are_applied(self):
         cfg = copy.deepcopy(CONFIG)
         cfg["environments"]["low_focus"].update(kelvin=2000, volume=0.9)
-        env = DryRunEnvironment(cfg)
-        changes = dict((a, to) for a, _, to in env.apply("low_focus"))
+        env = Environment(cfg)
+        changes = dict((a, to) for a, _, to, _ in env.apply("low_focus"))
         self.assertEqual(changes["screen"], f"{cfg['limits']['min_kelvin']} K")
         self.assertTrue(changes["sound"].endswith(f"{cfg['limits']['max_volume']:.2f}"))
+
+    def test_same_log_rows_with_and_without_sound(self):
+        """--dry-run gives the same action log as a real run; only the dry_run flag differs."""
+        dry, real = Environment(CONFIG), Environment(CONFIG, FakeSound())
+        for step in ("start", "low_focus", "default", "low_focus", "reset"):
+            rd = dry.start() if step == "start" else dry.reset() if step == "reset" else dry.apply(step)
+            rr = real.start() if step == "start" else real.reset() if step == "reset" else real.apply(step)
+            self.assertEqual([r[:3] for r in rd], [r[:3] for r in rr])
+            self.assertTrue(all(r[3] for r in rd))
+            self.assertEqual([r[3] for r in rr if r[0] == "sound"], [False])
+            self.assertTrue(all(r[3] for r in rr if r[0] == "screen"))     # screen backend not built yet
+
+    def test_sound_follows_the_environment_and_stops_at_reset(self):
+        snd = FakeSound()
+        env = Environment(CONFIG, snd)
+        env.start()
+        env.apply("low_focus")
+        env.reset()
+        tr, envs = CONFIG["transitions"], CONFIG["environments"]
+        self.assertEqual(snd.calls, [
+            ("play", envs["default"]["sound"], envs["default"]["volume"], tr["sound_fade_in_s"]),
+            ("play", envs["low_focus"]["sound"], envs["low_focus"]["volume"], tr["sound_crossfade_s"]),
+            ("stop", tr["sound_fade_out_s"]),
+        ])
+        self.assertEqual(env.env, "default")
+
+    def test_reset_from_warm_also_logs_the_screen_going_back(self):
+        env = Environment(CONFIG)
+        env.apply("low_focus")
+        rows = env.reset()
+        self.assertEqual([(r[0], r[2]) for r in rows], [("screen", "6500 K"), ("sound", "off")])
 
 
 if __name__ == "__main__":
