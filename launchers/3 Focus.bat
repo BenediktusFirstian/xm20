@@ -1,7 +1,7 @@
 @echo off
 title XM20 focus
 cd /d "%~dp0.."
-echo Live focus level for the current user. Options: --user NAME  --sim
+echo Live focus level. Asks for your name, then uses your focus model, else your baseline. Options: --user NAME  --sim
 echo.
 python xm20.py focus %*
 echo.

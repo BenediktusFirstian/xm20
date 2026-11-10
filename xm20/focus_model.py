@@ -6,6 +6,7 @@ Model         : models/<user>_focus.joblib + models/<user>_focus.json
 Live use      : clf = FocusClassifier(user)
                 clf.update(extract_row(stream))      once per second
                 clf.p (0..1 smoothed), clf.score (0..100), clf.state ("focused"/"unfocused"/"unknown")
+                clf.source: "svm" (usable model) > "baseline" (the user's eyes-open profile) > "attention"
 
     python xm20.py train  [user]     # (re)train from all of the user's sessions, print report
     python xm20.py report [user]     # print the saved model's report
@@ -26,7 +27,6 @@ import glob
 import json
 import math
 import os
-import re
 import sys
 import time
 from datetime import datetime
@@ -35,7 +35,7 @@ import numpy as np
 
 from .stream import FS, BANDS
 from .features import features
-from .profile import current_user
+from .profile import current_user, load_profile, list_profiles, slug as _profile_slug
 from .paths import FOCUS_DATA_DIR as DATA_DIR, MODEL_DIR
 
 SESSIONS_INDEX = os.path.join(DATA_DIR, "sessions.csv")
@@ -61,7 +61,7 @@ ROW_FIELDS = ["t", "session", "block", "label", "sec_in_block", "warmup", "artif
 
 
 def slug(name):
-    return re.sub(r"[^A-Za-z0-9_\-]+", "_", (name or "user").strip()) or "user"
+    return _profile_slug(name)          # same rule as the baseline profiles, so both stay linked per person
 
 
 # ---------------------------------------------------------------- features (training == live)
@@ -313,28 +313,98 @@ def format_report(meta):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- one person's data
+# Each person's baseline profile (data/profiles/<name>.json) and focus SVM (models/<name>_focus.*) share
+# the same slug, so the live apps can pick the best source that exists for them:
+#   1. "svm"       their trained focus model, when it is usable (see model_usable)
+#   2. "baseline"  their eyes-open baseline: how far engagement / alpha-beta / attention move from rest
+#   3. "attention" the band's own attention score, when there is neither
+SOURCE_LABELS = {"svm": "your focus model", "baseline": "your baseline", "attention": "band attention score"}
+BASELINE_KEYS = ("engage", "relax", "attention")
+BASELINE_WEIGHTS = {"engage": 0.4, "relax": -0.3, "attention": 0.3}    # + = pushes toward focused
+
+
+def baseline_reference(profile):
+    """Eyes-open mean / sd of the keys the baseline estimate uses, or None if the profile lacks them."""
+    eo = (profile or {}).get("eyes_open", {})
+    mean, sd = eo.get("mean", {}), eo.get("sd", {})
+    if not all(k in mean for k in BASELINE_KEYS):
+        return None
+    ref = {}
+    for k in BASELINE_KEYS:
+        floor = 10.0 if k == "attention" else 0.25 * abs(mean[k])     # 20 s of rest gives a narrow sd
+        ref[k] = (float(mean[k]), max(float(sd.get(k, 0.0)), floor, 1e-6))
+    return {"ref": ref, "created": profile.get("created", ""), "quality": profile.get("quality", "?")}
+
+
+def baseline_p(row, ref):
+    """Focus probability from how far this second sits from the user's resting eyes-open baseline.
+    Resting looks like ~45% (distracted side of the line); clearly more engaged than rest climbs past 55%."""
+    z = sum(w * (row[k] - ref[k][0]) / ref[k][1] for k, w in BASELINE_WEIGHTS.items())
+    z = max(-4.0, min(4.0, z))
+    return 1.0 / (1.0 + math.exp(-(1.2 * z - 0.2)))
+
+
+def known_users():
+    """Everyone with a baseline, focus data or a model, by slug."""
+    names = set(list_profiles())
+    if os.path.isdir(DATA_DIR):
+        names |= {d for d in os.listdir(DATA_DIR) if os.path.isdir(os.path.join(DATA_DIR, d))}
+    if os.path.isdir(MODEL_DIR):
+        names |= {f[:-len("_focus.json")] for f in os.listdir(MODEL_DIR) if f.endswith("_focus.json")}
+    return sorted(names, key=str.lower)
+
+
+def user_summary(name):
+    """What data exists for this person and which source the apps will use.
+    Returns {"source": ..., "lines": [(text, ok_bool), ...]} for name screens."""
+    s = slug(name)
+    prof = load_profile(s)
+    base = baseline_reference(prof)
+    meta = load_meta(s)
+    n_sess = len(list_sessions(s))
+    lines = []
+    if base:
+        lines.append((f"baseline: {base['created'][:10]}  ({base['quality']})", True))
+    else:
+        lines.append(("baseline: none yet", False))
+    if meta and model_usable(meta):                     # same test FocusClassifier applies
+        lines.append((f"focus model: {meta['cv_accuracy'] * 100:.0f}% accurate, {meta['n_sessions']} session(s)", True))
+        source = "svm"
+    else:
+        if meta:
+            lines.append((f"focus model: too weak to use yet ({meta['cv_accuracy'] * 100:.0f}%), collect again", False))
+        elif n_sess:
+            lines.append((f"focus model: {n_sess} session(s) recorded, not trained yet", False))
+        else:
+            lines.append(("focus model: none yet", False))
+        source = "baseline" if base else "attention"
+    return {"slug": s, "source": source, "lines": lines, "new": not (prof or meta or n_sess)}
+
+
 # ---------------------------------------------------------------- live classifier
 class FocusClassifier:
-    """Loads models/<user>_focus.joblib. Without a model it falls back to the band's attention score."""
+    """The user's focus estimate from the best data they have: SVM, else baseline, else attention score."""
 
     def __init__(self, user=None, on_th=0.6, off_th=0.4, on_dwell=2, off_dwell=3, ema=0.35):
         self.user = slug(user or current_user() or "user")
         self.model, self.features, self.meta = None, MODEL_FEATURES, {}
-        self.fallback = True
         self.reason = ""                      # why the model is not being used, if it exists but is weak
+        self.baseline = None
         try:
             import joblib
             bundle = joblib.load(model_path(self.user))
             self.model, self.features, self.meta = bundle["pipeline"], bundle["features"], bundle["meta"]
             self._focus_col = list(self.model.classes_).index(1)
-            self.fallback = False
         except Exception:
-            pass
-        if self.model is not None and not model_usable(self.meta):
-            self.reason = (f"focus SVM too weak ({(self.meta.get('cv_accuracy') or 0)*100:.0f}% vs attention "
-                           f"{(self.meta.get('attention_only_accuracy') or 0)*100:.0f}%): using the attention score, collect again")
             self.model = None
-            self.fallback = True
+        if self.model is not None and not model_usable(self.meta):
+            self.reason = (f"focus model too weak ({(self.meta.get('cv_accuracy') or 0)*100:.0f}% vs attention "
+                           f"{(self.meta.get('attention_only_accuracy') or 0)*100:.0f}%)")
+            self.model = None
+        if self.model is None:
+            self.baseline = baseline_reference(load_profile(self.user))
+        self.source = "svm" if self.model is not None else "baseline" if self.baseline else "attention"
         self.on_th, self.off_th, self.on_dwell, self.off_dwell, self.ema = on_th, off_th, on_dwell, off_dwell, ema
         self.p_raw = None
         self.p = None
@@ -347,14 +417,34 @@ class FocusClassifier:
         self._lvl_cand, self._lvl_n = None, 0
 
     @property
+    def fallback(self):
+        return self.source != "svm"
+
+    @property
     def score(self):
         return int(round(100 * self.p)) if self.p is not None else 0
 
+    def describe(self):
+        """(one-line explanation of the data in use, True if it is the user's own data)."""
+        if self.source == "svm":
+            mt = self.meta
+            return (f"Using your focus model  ·  {mt.get('cv_accuracy', 0) * 100:.0f}% accuracy  ·  "
+                    f"{mt.get('n_sessions', 0)} session(s)  ·  trained {mt.get('trained', '')[:10]}"), True
+        if self.source == "baseline":
+            why = self.reason or "no focus model yet"
+            return (f"Using your baseline from {self.baseline['created'][:10]} ({self.baseline['quality']})  ·  "
+                    f"{why}: run the focus collector for a sharper estimate"), True
+        why = f"{self.reason}, and no baseline" if self.reason else "No baseline or focus model"
+        return (f"{why} for {self.user}: showing the band's attention score. "
+                "Run the baseline, then the focus collector."), False
+
     def predict_raw(self, row):
-        if self.model is None:
-            return float(row.get("attention", 0)) / 100.0
-        x = np.array([[row[k] for k in self.features]], dtype=float)
-        return float(self.model.predict_proba(x)[0][self._focus_col])
+        if self.source == "svm":
+            x = np.array([[row[k] for k in self.features]], dtype=float)
+            return float(self.model.predict_proba(x)[0][self._focus_col])
+        if self.source == "baseline":
+            return baseline_p(row, self.baseline["ref"])
+        return float(row.get("attention", 0)) / 100.0
 
     def update(self, row):
         if row is None:
@@ -397,13 +487,12 @@ def cli(argv=None):
     cmd = argv[0] if argv else "report"
     user = argv[1] if len(argv) > 1 else current_user()
     if cmd == "list":
-        users = sorted(os.path.basename(p) for p in glob.glob(os.path.join(DATA_DIR, "*")) if os.path.isdir(p))
+        users = known_users()
         for u in users:
-            meta = load_meta(u)
-            acc = f"model cv {meta['cv_accuracy']*100:.0f}% ({meta['trained'][:10]})" if meta else "no model"
-            print(f"{u:20} {len(list_sessions(u))} session(s)   {acc}")
+            info = user_summary(u)
+            print(f"{u:20} " + "   ".join(t for t, _ in info["lines"]) + f"   -> apps use {SOURCE_LABELS[info['source']]}")
         if not users:
-            print("no focus data yet: run xm20.py collect")
+            print("no users yet: run xm20.py baseline, then xm20.py collect")
     elif cmd == "train":
         if not user:
             sys.exit("no current user: pass a name, e.g.  python xm20.py train alice")

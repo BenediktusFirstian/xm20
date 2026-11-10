@@ -27,7 +27,7 @@ python xm20.py scan              # optional: confirms the band is visible as XMi
 ```
 
 ```bash
-python xm20.py baseline          # 1. ~90 s per person: name, contact check, eyes open / closed, clench and blink calibration
+python xm20.py baseline          # 1. ~1 min per person: name, contact check, eyes open / closed
 ```
 
 ```bash
@@ -50,10 +50,10 @@ usually only becomes solid after two or three.
 |---|---|
 | `python xm20.py baseline` | Per-user calibration. Saves `data/profiles/<name>.json` and makes that name the current user. |
 | `python xm20.py collect` | Alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. Options: `--blocks 4`, `--block-s 45`, `--task subtract`. |
-| `python xm20.py focus` | Live focus level with timeline and per-level time. Logs to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
-| `python xm20.py viewer` | Dashboard: raw EEG, spectrum, band powers, attention and meditation, derived indices, state and mood estimate, SVM level, connection banner. `--no-log` skips raw CSV appends, `--seconds N` auto-stops. |
+| `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). Logs to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
+| `python xm20.py viewer` | Dashboard: raw EEG, spectrum, band powers, attention and meditation, derived indices, state and mood estimate, connection banner. Raw device data only: no user, profile or model. `--no-log` skips raw CSV appends, `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
-| `python xm20.py drone` | Focus Drone: the drone's height follows your live focus level; fly through rings set at each level. `Enter` take off, `1`/`2`/`3` difficulty, `K` keyboard demo, `P` pause, `--round N` seconds. Scores in `data/drone_scores.csv`. |
+| `python xm20.py drone` | Focus Drone: the drone's height follows your live focus level; fly through rings set at each level. `Enter` take off, `1`/`2`/`3` difficulty, `U` change pilot, `K` keyboard demo, `P` pause, `--round N` seconds. Scores in `data/drone_scores.csv`. |
 | `python xm20.py scan [ADDRESS]` | BLE scan, or dump a device's services and 30 s of raw bytes. |
 | `python xm20.py train [user]` | Retrain the focus SVM from saved sessions. |
 | `python xm20.py report [user]` | Print the saved model's report. |
@@ -98,7 +98,22 @@ The classifier is a support vector machine with an RBF kernel on standardised fe
 It is validated leave-blocks-out: whole blocks are held out, never random windows, because neighbouring
 windows overlap. The report also shows what the band's built-in attention score reaches on its own, as
 the bar the SVM has to beat, and which features separated the classes. A model that fails to beat that
-bar is saved but not used; the apps fall back to the attention score and say so.
+bar is saved but not used; the apps fall back and say so.
+
+### One person, one name
+
+A person's baseline (`data/profiles/<name>.json`) and focus model (`models/<name>_focus.*`) are stored
+under the same name. The focus app and the Focus Drone open with a name screen (last user pre-filled,
+known users listed) that shows what exists for that name, then use the best source available:
+
+1. **Focus model**, when it is usable (it beats the band's attention score in validation).
+2. **Baseline**, otherwise: each second is compared with that person's resting eyes-open baseline.
+   More engagement (beta / (alpha + theta)), less alpha/beta and higher attention than at rest push the
+   estimate up; resting reads about 45%.
+3. **Band attention score**, when the person has neither.
+
+`python xm20.py models` lists every known user, what data they have and which source the apps will use.
+The viewer has no user: it only shows the band's live data. Flappy only uses jaw clenches.
 
 Live, the probability is smoothed and mapped to four levels with hysteresis and a 2 s dwell:
 
@@ -112,7 +127,7 @@ Live, the probability is smoothed and mapped to four levels with hysteresis and 
 ## Focus Drone
 
 `python xm20.py drone` (or `launchers/Drone.bat`) turns the live focus number into altitude: the same smoothed
-probability the focus app shows, from the user's SVM, or the band's attention score when there is no usable model.
+probability the focus app shows, from the pilot's own data (see "One person, one name"). `U` between rounds changes pilot.
 Concentrating raises the drone and relaxing lowers it. Rings scroll in at heights centred on the four focus levels,
 so a round trains switching on purpose: climb into a DEEP FOCUS ring, then let go and sink into a MUCH DISTRACTED
 one eight seconds later. Rings in a row build a multiplier up to x5.
@@ -140,8 +155,7 @@ one eight seconds later. Rings in a row build a multiplier up to x5.
 
 - **Not connected**: band off, XNeuro still connected on the phone, or another XM20 app still open.
 - **Off skin / poor contact**: slide the band below the hairline, press for a few seconds, a damp forehead helps.
-- **Baseline says "no alpha response"**: eyes drifted or weak frontal alpha. Redo once with a fixed gaze;
-  the clench and blink calibration are still valid either way.
+- **Baseline says "no alpha response"**: eyes drifted or weak frontal alpha. Redo once with a fixed gaze.
 - **Report says the model will not be used**: the conditions did not differ enough. Do another `collect`
   session, keep the gaze on the dot, and keep the face still.
 - **Windows Bluetooth settings never show the band**: expected. The apps open a temporary BLE link instead of pairing.

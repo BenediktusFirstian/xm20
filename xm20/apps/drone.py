@@ -1,14 +1,15 @@
 """
 xm20.py drone - fly a drone with your focus.  More focus = higher.
 
-  python xm20.py drone               # live from the band, current user's focus model
-  python xm20.py drone --user alice
+  python xm20.py drone               # asks for the pilot's name first (last user pre-filled)
+  python xm20.py drone --user alice  # skip the name screen
   python xm20.py drone --sim         # synthetic EEG: hold SPACE to make the fake brain "focus"
   python xm20.py drone --round 180   # round length in seconds (default 120)
 
 How it plays
-  The drone's height follows the smoothed focus probability from the user's SVM (the same number the
-  focus app shows), or the band's attention score when there is no usable model. Rings drift in at
+  The drone's height follows the pilot's smoothed focus probability (the same number the focus app
+  shows), taken from their own data: their focus model if it is usable, otherwise their eyes-open
+  baseline, otherwise the band's attention score. The name screen shows which one. Rings drift in at
   different heights, each one centred on a focus level: concentrate to climb to the high rings, let go
   and breathe to sink to the low ones. Fly through as many as you can before time runs out; rings in a
   row build a multiplier. Before a round the drone already follows you, so you can warm up first.
@@ -18,7 +19,9 @@ How it plays
 Controls
   Enter       take off / play again          1 2 3  easy / normal / hard (between rounds)
   P           pause                          K      keyboard mode, between rounds: Up / Down fly (demo, no band)
-  Space       --sim only: hold to "focus"    Esc    quit
+  U           change pilot (between rounds)  Esc    quit
+  Space       --sim only: hold to "focus"
+Name screen: type a name, Tab cycles through known users, Enter confirms.
 Scores: data/drone_scores.csv
 """
 import csv
@@ -32,8 +35,9 @@ from datetime import datetime
 import pygame
 
 from xm20.stream import XM20Stream
-from xm20.profile import current_user
-from xm20.focus_model import FocusClassifier, extract_row, LEVELS, level_index
+from xm20.profile import current_user, set_current
+from xm20.focus_model import (FocusClassifier, extract_row, LEVELS, level_index, slug,
+                              known_users, user_summary, SOURCE_LABELS)
 from xm20.paths import DATA_DIR
 from xm20.ui import LEVEL_COLORS, connection_status, beep
 
@@ -45,7 +49,8 @@ def arg(flag, default=None):
 
 
 SIM = "--sim" in sys.argv
-USER = arg("--user") or current_user() or "user"
+ARG_USER = arg("--user")           # given: skip the name screen
+NAME_MAX = 24
 ROUND_S = float(arg("--round") or 120)
 SCORES = os.path.join(DATA_DIR, "drone_scores.csv")
 
@@ -116,8 +121,8 @@ class Ring:
 
 
 class Game:
-    def __init__(self, stream, clf):
-        self.s, self.clf = stream, clf
+    def __init__(self, stream, user, ask_name):
+        self.s = stream
         self.diff = "normal"
         self.keyboard = False
         self.kb_target = 0.0
@@ -131,8 +136,45 @@ class Game:
         self.paused = False
         self.connected = False
         self.hold = False
-        self.best = best_score(USER, self.diff)
+        self.set_user(user)
+        if ask_name:
+            self.ask_name()
+
+    # ------------------------------------------------------------ pilot
+    def set_user(self, name):
+        """Load this person's data (focus model, else baseline, else attention) and their best score."""
+        self.user = slug(name)
+        self.clf = FocusClassifier(self.user)
+        self.best = best_score(self.user, self.diff)
+        self.last_row_t = 0.0
+        self.artifact = False
         self.reset()
+
+    def ask_name(self):
+        self.state = "name"
+        self.name_buf = "" if self.user == "user" else self.user
+        self.name_info = user_summary(self.name_buf) if self.name_buf else None
+        self.name_pick = -1
+
+    def name_key(self, ev):
+        """Keys on the name screen. Returns True once a name is confirmed."""
+        if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            if self.name_buf.strip():
+                self.set_user(self.name_buf.strip())
+                set_current(self.user)                 # the other apps pre-fill this name next time
+                return True
+            return False
+        if ev.key == pygame.K_BACKSPACE:
+            self.name_buf = self.name_buf[:-1]
+        elif ev.key == pygame.K_TAB:
+            users = known_users()
+            if users:
+                self.name_pick = (self.name_pick + 1) % len(users)
+                self.name_buf = users[self.name_pick]
+        elif ev.unicode and ev.unicode.isprintable() and len(self.name_buf) < NAME_MAX:
+            self.name_buf += ev.unicode
+        self.name_info = user_summary(self.name_buf) if self.name_buf.strip() else None
+        return False
 
     def reset(self):
         self.state = "ready"          # ready / play / over
@@ -150,7 +192,7 @@ class Game:
     def control(self):
         if self.keyboard:
             return "keyboard"
-        return "attention" if self.clf.fallback else "svm"
+        return self.clf.source                 # "svm" / "baseline" / "attention"
 
     @property
     def target(self):
@@ -161,7 +203,7 @@ class Game:
     def set_diff(self, d):
         if self.state != "play":
             self.diff = d
-            self.best = best_score(USER, d)
+            self.best = best_score(self.user, d)
 
     def start(self):
         self.reset()
@@ -272,7 +314,7 @@ class Game:
         if self.control != "keyboard" and self.score > self.best:
             self.best, self.new_best = self.score, True
         save_score({
-            "time": datetime.now().isoformat(timespec="seconds"), "user": USER, "difficulty": self.diff,
+            "time": datetime.now().isoformat(timespec="seconds"), "user": self.user, "difficulty": self.diff,
             "round_s": int(ROUND_S), "rings": total, "caught": self.caught, "score": self.score,
             "best_streak": self.best_streak, "mean_focus": f"{self.p_sum / max(self.p_t, 1e-6):.3f}",
             "control": self.control, "sim": int(SIM),
@@ -444,7 +486,7 @@ def draw_panel(screen, art, g):
     panel = pygame.Surface((PANEL_W, H - HUD_H), pygame.SRCALPHA)
     panel.fill((30, 39, 46, 215))
     screen.blit(panel, (0, HUD_H))
-    src = {"keyboard": "keyboard demo", "attention": "attention stand-in", "svm": "your focus model"}[g.control]
+    src = "" if g.state == "name" else "keyboard demo" if g.control == "keyboard" else SOURCE_LABELS[g.control]
     art.text(screen, "FOCUS", art.f_mid, WHITE, topleft=(16, ALT_BOT + 8))
     art.text(screen, src, art.f_small, DIM, topleft=(16, ALT_BOT + 32))
     bounds = [0.0] + [thr for _, thr in LEVELS[1:]] + [1.0]
@@ -476,14 +518,15 @@ def draw_hud(screen, art, g):
     text, col, _, _ = connection_status(g.s)
     if g.keyboard:
         text, col = "keyboard mode (K to switch back)", "#0fbcf9"
-    art.text(screen, USER, art.f_mid, WHITE, topleft=(16, 6))
+    art.text(screen, "pilot?" if g.state == "name" else g.user, art.f_mid, WHITE, topleft=(16, 6))
     art.text(screen, text + ("   [simulation: hold SPACE to focus]" if SIM and not g.keyboard else ""),
              art.f_small, pygame.Color(col), topleft=(16, 33))
     art.text(screen, mmss(g.t_left), art.f_big, GOLD if g.state == "play" and g.t_left < 10 else WHITE, center=(W // 2, 22))
     art.text(screen, g.diff, art.f_small, DIM, center=(W // 2, 46))
     art.text(screen, f"{g.score}", art.f_big, WHITE, midright=(W - 16, 20))
-    info = f"rings {g.caught}/{g.caught + g.missed}   streak {g.streak}   best {g.best}"
-    art.text(screen, info, art.f_small, DIM, midright=(W - 16, 46))
+    if g.state != "name":                            # the previous pilot's best is meaningless here
+        info = f"rings {g.caught}/{g.caught + g.missed}   streak {g.streak}   best {g.best}"
+        art.text(screen, info, art.f_small, DIM, midright=(W - 16, 46))
 
 
 def card(screen, art, lines, h):
@@ -502,18 +545,42 @@ def card(screen, art, lines, h):
 
 def draw_overlay(screen, art, g):
     diffs = "   ".join(f"[{i}] {d.upper()}" if d == g.diff else f"{i} {d}" for i, d in enumerate(DIFFS, 1))
-    if g.state == "ready":
+    if g.state == "name":
+        cursor = "_" if int(time.time() * 2) % 2 else " "
+        lines = [
+            ("WHO IS FLYING?", art.f_big, WHITE),
+            ("Your name picks your own baseline and focus model.", art.f_txt, DIM),
+            ("", art.f_small, WHITE),
+            (g.name_buf + cursor, art.f_big, GOLD),
+            ("", art.f_small, WHITE),
+        ]
+        info = g.name_info
+        if info:
+            for text, ok in info["lines"]:
+                lines.append((text, art.f_txt, ZONE[3] if ok else DIM))
+            use = SOURCE_LABELS[info["source"]]
+            lines.append(((f"new pilot: flying on the {use}" if info["new"] else f"flying on {use}"),
+                          art.f_mid, WHITE if info["source"] != "attention" else ZONE[1]))
+        else:
+            lines += [("", art.f_txt, DIM)] * 3
+        users = known_users()
+        lines.append(("", art.f_small, WHITE))
+        lines.append((("known: " + "  ".join(users[:6]) + "   (Tab)") if users else "no saved users yet", art.f_small, DIM))
+        lines.append(("type your name, then ENTER", art.f_small, DIM))
+        card(screen, art, lines, 360)
+    elif g.state == "ready":
         waiting = not g.keyboard and g.clf.p is None
+        src = "keyboard demo" if g.keyboard else SOURCE_LABELS[g.clf.source]
         card(screen, art, [
             ("FOCUS DRONE", art.f_huge, WHITE),
             ("Concentrate to climb.  Relax to sink.", art.f_mid, GOLD),
             ("Fly through the rings at each focus level.", art.f_txt, WHITE),
-            ("The drone already follows you: warm up, then take off.", art.f_txt, DIM),
+            (f"{g.user} is flying on {src}", art.f_txt, DIM),
             ("", art.f_small, WHITE),
             (diffs, art.f_txt, WHITE),
             ("reading your signal..." if waiting else "press ENTER to take off", art.f_mid,
              DIM if waiting else ZONE[3]),
-            ("K = keyboard demo    P = pause    Esc = quit", art.f_small, DIM),
+            ("K = keyboard demo    U = change pilot    P = pause    Esc = quit", art.f_small, DIM),
         ], 330)
     elif g.state == "over":
         tot = max(sum(g.zone_t), 1e-6)
@@ -567,16 +634,19 @@ def draw(screen, art, g, now):
 def main():
     pygame.init()
     screen = pygame.display.set_mode((W, H))
-    pygame.display.set_caption(f"XM20 focus drone  -  {USER}" + ("  (simulation)" if SIM else ""))
+    caption = "XM20 focus drone" + ("  (simulation)" if SIM else "")
+    pygame.display.set_caption(caption)
     clock = pygame.time.Clock()
     art = Art()
-    stream = XM20Stream(sim=SIM).start()
-    clf = FocusClassifier(USER)
-    g = Game(stream, clf)
-    if clf.reason:
-        print(clf.reason)
-    elif clf.model is None:
-        print(f"no focus model for {USER}: flying on the band's attention score. Run 'python xm20.py collect' first for a better one.")
+    stream = XM20Stream(sim=SIM).start()            # connects while the pilot types their name
+    g = Game(stream, ARG_USER or current_user() or "user", ask_name=not ARG_USER)
+
+    def announce():
+        pygame.display.set_caption(f"{caption}  -  {g.user}")
+        print(g.clf.describe()[0])
+
+    if ARG_USER:
+        announce()
     running = True
     while running:
         dt = min(clock.tick(60) / 1000.0, 0.05)
@@ -587,6 +657,12 @@ def main():
             elif ev.type == pygame.KEYDOWN:
                 if ev.key == pygame.K_ESCAPE:
                     running = False
+                elif g.state == "name":
+                    if g.name_key(ev):
+                        announce()
+                elif ev.key == pygame.K_u and g.state != "play":
+                    g.keyboard = False
+                    g.ask_name()
                 elif ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER) and g.state != "play":
                     g.paused = False
                     g.start()
@@ -606,8 +682,9 @@ def main():
     stream.stop()
     pygame.quit()
     if g.state == "play" and g.caught + g.missed:
-        print(f"{USER}: quit mid-round with {g.score} points, rings {g.caught}/{g.caught + g.missed}")
-    print(f"best {g.diff} score for {USER}: {g.best}")
+        print(f"{g.user}: quit mid-round with {g.score} points, rings {g.caught}/{g.caught + g.missed}")
+    if g.state != "name":
+        print(f"best {g.diff} score for {g.user}: {g.best}")
 
 
 if __name__ == "__main__":

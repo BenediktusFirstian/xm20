@@ -1,17 +1,23 @@
 """
-xm20.py focus - live focus level from the user's trained SVM.
+xm20.py focus - live focus level for one person, drawn as a rising graph.
 
-  python xm20.py focus                  # current user
-  python xm20.py focus --user alice
+  python xm20.py focus                  # asks who is using the band (last user pre-filled)
+  python xm20.py focus --user alice     # skip the name screen
   python xm20.py focus --sim            # fake data: alternates focus / relax every 20 s
-  python xm20.py focus --report         # print today's log summary (no window)
-  python xm20.py focus --report 2026-11-09
+  python xm20.py focus --report         # print today's log summary for the last user (no window)
+  python xm20.py focus --report 2026-11-09 --user alice
 
-Levels, from the smoothed focus probability (or the band's attention score when no usable model exists):
+The name picks that person's data: their trained focus model if it is usable, otherwise their
+eyes-open baseline, otherwise the band's own attention score. The name screen shows which.
+
+Levels, from the smoothed focus probability:
   DEEP FOCUS  >= 80%      FOCUSED  55-80%      DISTRACTED  30-55%      MUCH DISTRACTED  < 30%
 A level must hold for 2 s before it is shown, and crossing a threshold needs a small extra margin,
 so the display does not flicker. Seconds with a clench, blink, big movement or poor contact are
 shown as artifact and hold the previous estimate.
+
+The window plots focus over time: the line climbs as focus goes up, coloured by zone.
+Keys: 1-4 time range (2 min / 5 min / 15 min / 1 hour), R toggles the raw (unsmoothed) line, Esc quits.
 Log: data/focus_log/<user>/<date>.csv, one row per second.
 """
 import collections
@@ -20,16 +26,23 @@ import os
 import sys
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from datetime import datetime, date
 
 from xm20.stream import XM20Stream
-from xm20.profile import current_user
-from xm20.focus_model import FocusClassifier, extract_row, slug, LEVELS
+from xm20.profile import current_user, set_current
+from xm20.focus_model import FocusClassifier, extract_row, slug, LEVELS, known_users, user_summary, SOURCE_LABELS
 from xm20.paths import FOCUS_LOG_DIR as LOG_DIR
-from xm20.ui import BG, FG, DIM, PANEL, ORANGE, RED, FONT, LEVEL_COLORS, connection_status, mmss
+from xm20.ui import BG, FG, DIM, PANEL, ORANGE, RED, GREEN, BLUE, FONT, LEVEL_COLORS, connection_status, mmss
 
-TIMELINE_W = 840            # one column per second = 14 minutes
 LEVEL_NAMES = [name for name, _ in LEVELS]
+ZONES = [(0.00, 0.30, "much distracted"), (0.30, 0.55, "distracted"), (0.55, 0.80, "focused"), (0.80, 1.00, "deep focus")]
+RANGES = [(120, "2 min"), (300, "5 min"), (900, "15 min"), (3600, "1 hour")]
+HISTORY_S = 3600
+
+CARD = PANEL                 # card / chart background
+RAISED = "#485460"           # active segmented-control button
+GRID = "#3d4652"             # chart grid lines
 
 
 def arg(flag, default=None):
@@ -39,67 +52,246 @@ def arg(flag, default=None):
 
 
 SIM = "--sim" in sys.argv
-USER = arg("--user") or current_user() or "user"
+ARG_USER = arg("--user")                      # given: skip the name screen
 SECONDS = float(arg("--seconds") or 0) or None
+
+
+def blend(hex_colour, factor, base=CARD):
+    """Mix hex_colour into base; factor 0 = base, 1 = colour."""
+    a = [int(hex_colour[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(base[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(int(bc + (ac - bc) * factor) for ac, bc in zip(a, b))
+
+
+def zone_of(p):
+    for a, b, name in reversed(ZONES):
+        if p >= a:
+            return name
+    return ZONES[0][2]
 
 
 class FocusApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(f"XM20 focus  -  {USER}" + (" (simulation)" if SIM else ""))
-        self.geometry("900x640")
+        self.title("XM20 focus" + (" (simulation)" if SIM else ""))
+        self.geometry("1120x780")
+        self.minsize(880, 640)
         self.configure(bg=BG)
-        self.resizable(False, False)
-        self.stream = XM20Stream(sim=SIM).start()
-        self.clf = FocusClassifier(USER)
+        self.stream = XM20Stream(sim=SIM).start()      # connects while the name is typed
+        self.user = None
+        self.clf = None
+        self.closed = False
+        self.log_f = None
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda e: self.close())
+        if ARG_USER:
+            self.start_session(ARG_USER)
+        else:
+            self.show_name_screen()
+
+    # ------------------------------------------------------------ name screen
+    def show_name_screen(self):
+        f = self.name_frame = tk.Frame(self, bg=BG)
+        f.place(relx=0.5, rely=0.42, anchor="center")
+        tk.Label(f, text="Focus", bg=BG, fg=FG, font=(FONT, 28, "bold")).pack(anchor="w")
+        tk.Label(f, text="Who is using the band? Your name picks your own baseline and focus model.",
+                 bg=BG, fg=DIM, font=(FONT, 12)).pack(anchor="w", pady=(2, 16))
+        row = tk.Frame(f, bg=BG)
+        row.pack(anchor="w")
+        self.name_var = tk.StringVar(value=current_user() or "")
+        entry = tk.Entry(row, textvariable=self.name_var, font=(FONT, 18), width=22, relief="flat",
+                         bg=PANEL, fg=FG, insertbackground=FG)
+        entry.pack(side="left", ipady=6, ipadx=8)
+        entry.bind("<Return>", lambda e: self.submit_name())
+        entry.focus_set()
+        entry.icursor("end")
+        tk.Button(row, text="Start", command=self.submit_name, bg=BLUE, fg="white", font=(FONT, 13, "bold"),
+                  relief="flat", padx=22, pady=6, cursor="hand2").pack(side="left", padx=12)
+        users = known_users()
+        if users:
+            chips = tk.Frame(f, bg=BG)
+            chips.pack(anchor="w", pady=(10, 0))
+            tk.Label(chips, text="known:", bg=BG, fg=DIM, font=(FONT, 10)).pack(side="left")
+            for u in users[:10]:
+                c = tk.Label(chips, text=u, bg=PANEL, fg=FG, font=(FONT, 10), padx=10, pady=3, cursor="hand2")
+                c.pack(side="left", padx=(6, 0))
+                c.bind("<Button-1>", lambda e, u=u: (self.name_var.set(u), entry.icursor("end")))
+        self.data_lbls = [tk.Label(f, text="", bg=BG, fg=DIM, font=(FONT, 11), anchor="w") for _ in range(3)]
+        self.data_lbls[0].pack(anchor="w", pady=(18, 0))
+        for lbl in self.data_lbls[1:]:
+            lbl.pack(anchor="w")
+        self.name_var.trace_add("write", lambda *a: self.show_user_data())
+        self.show_user_data()
+
+    def show_user_data(self):
+        name = self.name_var.get().strip()
+        if not name:
+            for lbl in self.data_lbls:
+                lbl.config(text="")
+            return
+        info = user_summary(name)
+        for lbl, (text, ok) in zip(self.data_lbls, info["lines"]):
+            lbl.config(text=("✓  " if ok else "–  ") + text, fg=GREEN if ok else DIM)
+        use = SOURCE_LABELS[info["source"]]
+        self.data_lbls[2].config(text=(f"new user: will use the {use}" if info["new"] else f"will use {use}"),
+                                 fg=FG if info["source"] != "attention" else ORANGE)
+
+    def submit_name(self):
+        name = self.name_var.get().strip()
+        if name:
+            self.name_frame.destroy()
+            self.start_session(name)
+
+    # ------------------------------------------------------------ session
+    def start_session(self, name):
+        self.user = slug(name)
+        set_current(self.user)                      # the other apps pre-fill this name next time
+        self.title(f"XM20 focus  -  {self.user}" + (" (simulation)" if SIM else ""))
+        self.clf = FocusClassifier(self.user)
         self.t0 = time.time()
         self.last_row_t = 0
-        self.tl = collections.deque(maxlen=TIMELINE_W)
+        self.hist = collections.deque(maxlen=HISTORY_S)      # (t, p, p_raw, artifact)
         self.sec_total = self.sec_art = 0
         self.sec_level = collections.Counter()
         self.deep_streak = self.best_deep = 0
         self.log_f = self.log_w = None
         self.log_day = None
-        self.closed = False
+        self.range_i = 1
+        self.show_raw = False
+        self.connected = None
 
-        if self.clf.model is not None:
-            mt = self.clf.meta
-            head, hcol = (f"{USER}    model: {mt.get('cv_accuracy', 0)*100:.0f}% leave-blocks-out, "
-                          f"trained {mt.get('trained', '')[:10]}, {mt.get('n_sessions', 0)} session(s)"), DIM
-        elif self.clf.reason:
-            head, hcol = f"{USER}    {self.clf.reason}", ORANGE
-        else:
-            head, hcol = f"{USER}    NO TRAINED MODEL - using the band's attention score as a stand-in. Run the focus collector.", ORANGE
-        tk.Label(self, text=head, bg=BG, fg=hcol, font=(FONT, 11), wraplength=860).pack(pady=(12, 0))
-        self.status = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 11))
-        self.status.pack(pady=(2, 0))
+        self.build_header()
+        self.build_hero()
+        self.build_footer()
+        self.build_tiles()
+        self.build_graph()
 
-        self.level_lbl = tk.Label(self, text="waiting for data", bg=BG, fg=DIM, font=(FONT, 44, "bold"))
-        self.level_lbl.pack(pady=(22, 0))
-        self.since_lbl = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 12))
-        self.since_lbl.pack()
-        self.gauge = tk.Canvas(self, width=640, height=44, bg=BG, highlightthickness=0)
-        self.gauge.pack(pady=(14, 2))
-        tk.Label(self, text="much distracted  < 30%     |     distracted  30-55%     |     focused  55-80%     |     deep focus  >= 80%",
-                 bg=BG, fg=DIM, font=(FONT, 9)).pack()
-
-        self.timeline = tk.Canvas(self, width=TIMELINE_W, height=56, bg=PANEL, highlightthickness=0)
-        self.timeline.pack(pady=(22, 0))
-        tk.Label(self, text="last 14 minutes, one column per second.  grey = movement / blink / poor contact",
-                 bg=BG, fg=DIM, font=(FONT, 9)).pack()
-
-        self.stats = tk.Label(self, text="", bg=BG, fg=FG, font=("Consolas", 12), justify="left")
-        self.stats.pack(pady=(26, 0))
-        self.foot = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 9))
-        self.foot.pack(side="bottom", pady=8)
-        self.draw_gauge(None, False)
+        for i in range(len(RANGES)):
+            self.bind(str(i + 1), lambda e, i=i: self.set_range(i))
+        self.bind("<r>", lambda e: self.toggle_raw())
+        self.bind("<R>", lambda e: self.toggle_raw())
         self.after(250, self.tick)
-        self.protocol("WM_DELETE_WINDOW", self.close)
+
+    # ------------------------------------------------------------ layout
+    def build_header(self):
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill="x", padx=24, pady=(18, 0))
+        left = tk.Frame(bar, bg=BG)
+        left.pack(side="left", fill="x", expand=True)
+        title = tk.Frame(left, bg=BG)
+        title.pack(anchor="w")
+        tk.Label(title, text="Focus", bg=BG, fg=FG, font=(FONT, 20, "bold")).pack(side="left")
+        tk.Label(title, text=f"  {self.user}" + ("  ·  simulation" if SIM else ""), bg=BG, fg=DIM,
+                 font=(FONT, 13)).pack(side="left", pady=(6, 0))
+
+        info, own = self.clf.describe()
+        col = DIM if self.clf.source == "svm" else ORANGE if not own else FG
+        tk.Label(left, text=info, bg=BG, fg=col, font=(FONT, 10), anchor="w", justify="left",
+                 wraplength=700).pack(anchor="w", pady=(2, 0))
+
+        self.status = tk.Label(bar, text="connecting...", bg=CARD, fg=DIM, font=(FONT, 10, "bold"), padx=14, pady=6)
+        self.status.pack(side="right", anchor="n", pady=(4, 0))
+
+    def build_hero(self):
+        hero = tk.Frame(self, bg=BG)
+        hero.pack(fill="x", padx=24, pady=(18, 10))
+        left = tk.Frame(hero, bg=BG)
+        left.pack(side="left", anchor="sw")
+        row = tk.Frame(left, bg=BG)
+        row.pack(anchor="w")
+        self.pct_lbl = tk.Label(row, text="--", bg=BG, fg=DIM, font=(FONT, 46, "bold"))
+        self.pct_lbl.pack(side="left")
+        tk.Label(row, text="%", bg=BG, fg=DIM, font=(FONT, 22, "bold")).pack(side="left", anchor="n", pady=(14, 0))
+        col = tk.Frame(row, bg=BG)
+        col.pack(side="left", padx=(20, 0), anchor="center")
+        self.level_lbl = tk.Label(col, text="Waiting for data", bg=BG, fg=DIM, font=(FONT, 22, "bold"), anchor="w")
+        self.level_lbl.pack(anchor="w")
+        self.sub_lbl = tk.Label(col, text="put the band on and hold still for a few seconds", bg=BG, fg=DIM,
+                                font=(FONT, 11), anchor="w")
+        self.sub_lbl.pack(anchor="w")
+
+        seg = tk.Frame(hero, bg=CARD, padx=3, pady=3)
+        seg.pack(side="right", anchor="se", pady=(0, 6))
+        self.range_btns = []
+        for i, (_, name) in enumerate(RANGES):
+            b = tk.Label(seg, text=name, bg=CARD, fg=DIM, font=(FONT, 10, "bold"), padx=14, pady=5, cursor="hand2")
+            b.pack(side="left", padx=1)
+            b.bind("<Button-1>", lambda e, i=i: self.set_range(i))
+            b.bind("<Enter>", lambda e, b=b: b.config(fg=FG))
+            b.bind("<Leave>", lambda e: self.paint_range_btns())
+            self.range_btns.append(b)
+        self.raw_btn = tk.Label(hero, text="raw line: off", bg=BG, fg=DIM, font=(FONT, 9), cursor="hand2")
+        self.raw_btn.pack(side="right", anchor="se", padx=(0, 14), pady=(0, 12))
+        self.raw_btn.bind("<Button-1>", lambda e: self.toggle_raw())
+        self.paint_range_btns()
+
+    def build_graph(self):
+        self.graph = tk.Canvas(self, bg=CARD, highlightthickness=0, height=330)
+        self.graph.pack(fill="both", expand=True, padx=24)
+        self.label_font = tkfont.Font(family=FONT, size=10, weight="bold")
+        self.graph.bind("<Configure>", lambda e: self.draw_graph())
+
+    def build_tiles(self):
+        wrap = tk.Frame(self, bg=BG)
+        self.tiles = {}
+        for i, name in enumerate(reversed(LEVEL_NAMES)):          # deep focus first
+            wrap.columnconfigure(i, weight=1, uniform="tile")
+            t = tk.Frame(wrap, bg=CARD)
+            t.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0 if i == 3 else 6))
+            tk.Frame(t, bg=LEVEL_COLORS[name], width=4).pack(side="left", fill="y")
+            body = tk.Frame(t, bg=CARD, padx=14, pady=10)
+            body.pack(side="left", fill="both", expand=True)
+            tk.Label(body, text=name.capitalize(), bg=CARD, fg=DIM, font=(FONT, 10), anchor="w").pack(anchor="w")
+            line = tk.Frame(body, bg=CARD)
+            line.pack(anchor="w", fill="x")
+            tm = tk.Label(line, text="00:00", bg=CARD, fg=FG, font=(FONT, 18, "bold"))
+            tm.pack(side="left")
+            pc = tk.Label(line, text="0%", bg=CARD, fg=LEVEL_COLORS[name], font=(FONT, 12, "bold"))
+            pc.pack(side="right", anchor="s", pady=(0, 3))
+            bar = tk.Canvas(body, bg=GRID, height=4, highlightthickness=0)
+            bar.pack(fill="x", pady=(6, 0))
+            self.tiles[name] = (tm, pc, bar)
+
+        summ = tk.Frame(self, bg=BG)
+        summ.pack(side="bottom", fill="x", padx=24, pady=(14, 0))
+        self.summary = {}
+        for i, key in enumerate(("Session", "Longest deep focus", "Current deep streak", "Movement / artifacts")):
+            summ.columnconfigure(i, weight=1, uniform="sum")
+            f = tk.Frame(summ, bg=BG)
+            f.grid(row=0, column=i, sticky="w")
+            tk.Label(f, text=key, bg=BG, fg=DIM, font=(FONT, 9)).pack(anchor="w")
+            v = tk.Label(f, text="--", bg=BG, fg=FG, font=(FONT, 14, "bold"))
+            v.pack(anchor="w")
+            self.summary[key] = v
+        wrap.pack(side="bottom", fill="x", padx=24, pady=(14, 0))     # packed after: sits above the summary row
+
+    def build_footer(self):
+        foot = tk.Frame(self, bg=BG)
+        foot.pack(side="bottom", fill="x", padx=24, pady=(10, 12))
+        self.foot = tk.Label(foot, text="", bg=BG, fg=DIM, font=(FONT, 9))
+        self.foot.pack(side="left")
+        tk.Label(foot, text="1-4 time range    R raw line    Esc quit", bg=BG, fg=DIM, font=(FONT, 9)).pack(side="right")
+
+    # ------------------------------------------------------------ controls
+    def set_range(self, i):
+        self.range_i = i
+        self.paint_range_btns()
+        self.draw_graph()
+
+    def paint_range_btns(self):
+        for i, b in enumerate(self.range_btns):
+            on = i == self.range_i
+            b.config(bg=RAISED if on else CARD, fg=FG if on else DIM)
+
+    def toggle_raw(self):
+        self.show_raw = not self.show_raw
+        self.raw_btn.config(text=f"raw line: {'on' if self.show_raw else 'off'}", fg=FG if self.show_raw else DIM)
+        self.draw_graph()
 
     # ------------------------------------------------------------ loop
     def tick(self):
         text, col, connected, _ = connection_status(self.stream)
-        self.status.config(text=text, fg=col)
+        self.status.config(text="●  " + text, fg=col)
         now = time.time()
         if SIM:
             self.stream.sim_state = "focus" if int((now - self.t0) // 20) % 2 else "relax"
@@ -108,9 +300,11 @@ class FocusApp(tk.Tk):
             row = extract_row(self.stream, now)
             if row:
                 self.on_row(row)
-        elif not connected:
-            self.level_lbl.config(text="not connected", fg=RED)
-            self.since_lbl.config(text="")
+        elif not connected and self.connected is not False:  # only on change
+            self.pct_lbl.config(text="--", fg=DIM)
+            self.level_lbl.config(text="Not connected", fg=RED)
+            self.sub_lbl.config(text="switch the band on and close the XNeuro app; reconnecting automatically", fg=DIM)
+        self.connected = connected
         if SECONDS and now - self.t0 > SECONDS:
             self.close()
             return
@@ -122,76 +316,172 @@ class FocusApp(tk.Tk):
         self.sec_total += 1
         if art:
             self.sec_art += 1
-            colour = LEVEL_COLORS["artifact"]
         else:
             self.sec_level[level] += 1
-            colour = LEVEL_COLORS.get(level, LEVEL_COLORS["unknown"])
         if level == "deep focus" and not art:
             self.deep_streak += 1
             self.best_deep = max(self.best_deep, self.deep_streak)
         else:
             self.deep_streak = 0
-        self.tl.append(colour)
+        self.hist.append((row["t"], self.clf.p, self.clf.p_raw, art))
         self.log(row, level, art)
         self.redraw(level, art, row["t"])
 
     # ------------------------------------------------------------ drawing
+    def trend(self):
+        pts = [p for t, p, _, a in list(self.hist)[-20:] if p is not None and not a]
+        if len(pts) < 10:
+            return "", DIM
+        recent, before = sum(pts[-5:]) / 5, sum(pts[:5]) / 5
+        d = recent - before
+        if d > 0.05:
+            return "↑ rising", GREEN
+        if d < -0.05:
+            return "↓ falling", ORANGE
+        return "→ steady", DIM
+
     def redraw(self, level, art, t):
         p = self.clf.p
-        if art:
-            self.level_lbl.config(text="movement / artifact", fg=LEVEL_COLORS["artifact"])
-        elif level == "unknown":
-            self.level_lbl.config(text="settling...", fg=DIM)
-        else:
-            self.level_lbl.config(text=level.upper(), fg=LEVEL_COLORS[level])
-        if self.clf.level_since and level != "unknown":
-            self.since_lbl.config(text=f"for {mmss(t - self.clf.level_since)}")
-        self.draw_gauge(p, art)
-        c = self.timeline
-        c.delete("all")
-        x0 = TIMELINE_W - len(self.tl)
-        for i, colour in enumerate(self.tl):
-            c.create_line(x0 + i, 6, x0 + i, 50, fill=colour)
-        for m in range(1, 15):
-            x = TIMELINE_W - m * 60
-            c.create_line(x, 50, x, 56, fill=DIM)
-        tot = max(self.sec_total, 1)
-        counted = max(self.sec_total - self.sec_art, 1)
-
-        def cell(name):
-            s = self.sec_level.get(name, 0)
-            return f"{name:16} {mmss(s)}  {s / counted * 100:3.0f}%"
-
-        self.stats.config(text=(f"{cell('deep focus')}      {cell('focused')}\n"
-                                f"{cell('distracted')}      {cell('much distracted')}\n\n"
-                                f"session {mmss(self.sec_total)}    longest deep focus {mmss(self.best_deep)}    "
-                                f"artifacts {self.sec_art / tot * 100:.0f}%"
-                                + ("    [attention stand-in]" if self.clf.fallback else "")))
-        self.foot.config(text=f"log: data\\focus_log\\{slug(USER)}\\{date.today().isoformat()}.csv")
-
-    def draw_gauge(self, p, art):
-        c = self.gauge
-        c.delete("all")
-        w, h = 640, 44
-        zones = [(0.0, 0.30, "much distracted"), (0.30, 0.55, "distracted"), (0.55, 0.80, "focused"), (0.80, 1.0, "deep focus")]
-        for a, b, name in zones:                                   # faint zone tint
-            c.create_rectangle(int(w * a), 12, int(w * b), h - 12, fill=self._dim(LEVEL_COLORS[name]), outline="")
         if p is not None:
-            name = LEVELS[max(i for i, (_, thr) in enumerate(LEVELS) if p >= thr)][0]
-            c.create_rectangle(0, 12, int(w * p), h - 12, fill=LEVEL_COLORS[name], outline="")
-        for _, _, name in zones[1:]:
-            pass
-        for thr in (0.30, 0.55, 0.80):
-            x = int(w * thr)
-            c.create_line(x, 4, x, h - 4, fill=FG, width=2)
-        c.create_text(w // 2, h // 2, text=("artifact" if art else f"{int(100 * p)}%" if p is not None else ""),
-                      fill=FG, font=(FONT, 11, "bold"))
+            self.pct_lbl.config(text=f"{int(round(100 * p))}", fg=LEVEL_COLORS[zone_of(p)])
+        if art:
+            self.level_lbl.config(text="Movement", fg=LEVEL_COLORS["artifact"])
+            self.sub_lbl.config(text="clench, blink or poor contact - holding the last estimate", fg=DIM)
+        elif level == "unknown":
+            self.level_lbl.config(text="Settling...", fg=DIM)
+            self.sub_lbl.config(text="collecting the first few seconds", fg=DIM)
+        else:
+            self.level_lbl.config(text=level.capitalize(), fg=LEVEL_COLORS[level])
+            since = f"for {mmss(t - self.clf.level_since)}" if self.clf.level_since else ""
+            tr, tcol = self.trend()
+            self.sub_lbl.config(text="    ".join(s for s in (since, tr) if s), fg=tcol if tr else DIM)
+        self.draw_graph()
+        self.draw_tiles()
+        self.foot.config(text=f"log  data\\focus_log\\{self.user}\\{date.today().isoformat()}.csv")
 
-    @staticmethod
-    def _dim(hex_colour, factor=0.35):
-        r, g, b = (int(hex_colour[i:i + 2], 16) for i in (1, 3, 5))
-        bg = (0x1e, 0x27, 0x2e)
-        return "#%02x%02x%02x" % tuple(int(bgc + (cc - bgc) * factor) for cc, bgc in zip((r, g, b), bg))
+    def draw_tiles(self):
+        counted = max(self.sec_total - self.sec_art, 1)
+        for name, (tm, pc, bar) in self.tiles.items():
+            s = self.sec_level.get(name, 0)
+            frac = s / counted
+            tm.config(text=mmss(s))
+            pc.config(text=f"{frac * 100:.0f}%")
+            bar.delete("all")
+            w = bar.winfo_width()
+            if frac > 0:
+                bar.create_rectangle(0, 0, max(2, int(w * frac)), 4, fill=LEVEL_COLORS[name], outline="")
+        self.summary["Session"].config(text=mmss(self.sec_total))
+        self.summary["Longest deep focus"].config(text=mmss(self.best_deep))
+        self.summary["Current deep streak"].config(text=mmss(self.deep_streak),
+                                                   fg=LEVEL_COLORS["deep focus"] if self.deep_streak else FG)
+        art = self.sec_art / max(self.sec_total, 1) * 100
+        self.summary["Movement / artifacts"].config(text=f"{art:.0f}%", fg=ORANGE if art > 25 else FG)
+
+    def draw_graph(self):
+        c = self.graph
+        c.delete("all")
+        W, H = c.winfo_width(), c.winfo_height()
+        if W < 50 or H < 50:
+            return
+        label_w = max(self.label_font.measure(name.capitalize()) for _, _, name in ZONES)
+        L, R, T, B = 52, W - label_w - 32, 18, H - 42          # plot area
+        span = RANGES[self.range_i][0]
+
+        def ys(p):
+            return B - p * (B - T)
+
+        # zone bands, threshold lines, labels
+        cur_zone = zone_of(self.clf.p) if self.clf.p is not None else None
+        for a, b, name in ZONES:
+            col = LEVEL_COLORS[name]
+            c.create_rectangle(L, ys(b), R, ys(a), fill=blend(col, 0.07), outline="")
+            on = name == cur_zone
+            c.create_text(R + 14, (ys(a) + ys(b)) / 2, text=name.capitalize(), anchor="w",
+                          fill=col if on else blend(col, 0.55), font=(FONT, 10, "bold" if on else "normal"))
+        for v in (0.0, 0.30, 0.55, 0.80, 1.0):
+            y = ys(v)
+            if 0 < v < 1:
+                c.create_line(L, y, R, y, fill=GRID, dash=(3, 4))
+            c.create_text(L - 10, y, text=f"{int(v * 100)}%", anchor="e", fill=DIM, font=(FONT, 9))
+
+        # time axis
+        step = {120: 30, 300: 60, 900: 180, 3600: 600}[span]
+        for s in range(0, span + 1, step):
+            x = R - s / span * (R - L)
+            if 0 < s < span:
+                c.create_line(x, T, x, B, fill=GRID)
+            label = "now" if s == 0 else (f"-{s}s" if s < 60 else f"-{s // 60} min")
+            c.create_text(x, B + 26, text=label, fill=DIM, font=(FONT, 9))
+        c.create_line(L, B, R, B, fill=GRID)
+
+        pts = [h for h in self.hist if h[0] >= (self.hist[-1][0] - span if self.hist else 0)]
+        if not pts:
+            c.create_text((L + R) / 2, (T + B) / 2, text="waiting for data...", fill=DIM, font=(FONT, 14))
+            return
+        t_now = pts[-1][0]
+
+        def xs(t):
+            return R - (t_now - t) / span * (R - L)
+
+        sec_w = max(1.5, (R - L) / span)
+
+        # artifact strip under the plot
+        for t, p, _, art in pts:
+            if art:
+                x = xs(t)
+                c.create_rectangle(x - sec_w / 2, B + 4, x + sec_w / 2, B + 10, fill=LEVEL_COLORS["artifact"], outline="")
+
+        # optional raw (unsmoothed) line
+        if self.show_raw:
+            seg = []
+            for t, _, pr, art in pts:
+                if pr is None or art:
+                    if len(seg) >= 4:
+                        c.create_line(*seg, fill=blend(FG, 0.35), width=1)
+                    seg = []
+                    continue
+                seg += [xs(t), ys(pr)]
+            if len(seg) >= 4:
+                c.create_line(*seg, fill=blend(FG, 0.35), width=1)
+
+        # smoothed focus line, split into runs by zone; artifacts and gaps break the line
+        runs, run, prev = [], [], None
+        for t, p, _, art in pts:
+            if p is None or art or (prev and t - prev[0] > 2.5):
+                if run:
+                    runs.append(run)
+                run, prev = [], None
+                continue
+            z = zone_of(p)
+            if run and z != run[-1][2]:
+                runs.append(run)
+                run = [prev]                       # start the new run at the last point so the line joins up
+            run.append((t, p, z))
+            prev = (t, p, z)
+        if run:
+            runs.append(run)
+
+        for run in runs:
+            z = run[-1][2]
+            col = LEVEL_COLORS[z]
+            line = [v for t, p, _ in run for v in (xs(t), ys(p))]
+            if len(run) == 1:
+                line += [line[0] + 0.5, line[1]]
+            poly = line + [line[-2], B, line[0], B]
+            c.create_polygon(*poly, fill=blend(col, 0.25), outline="")
+            c.create_line(*line, fill=col, width=3, capstyle="round", joinstyle="round")
+
+        # current value marker
+        last = next((h for h in reversed(pts) if h[1] is not None and not h[3]), None)
+        if last:
+            x, y = xs(last[0]), ys(last[1])
+            col = LEVEL_COLORS[zone_of(last[1])]
+            c.create_line(L, y, R, y, fill=blend(col, 0.4), dash=(2, 3))
+            c.create_oval(x - 7, y - 7, x + 7, y + 7, fill=CARD, outline=col, width=3)
+            txt = f"{int(round(100 * last[1]))}%"
+            ty = min(max(y, T + 12), B - 12)
+            c.create_rectangle(x - 58, ty - 12, x - 14, ty + 12, fill=col, outline="")
+            c.create_text(x - 36, ty, text=txt, fill=BG, font=(FONT, 10, "bold"))
 
     # ------------------------------------------------------------ log
     def log(self, row, level, art):
@@ -199,7 +489,7 @@ class FocusApp(tk.Tk):
         if self.log_w is None or day != self.log_day:
             if self.log_f:
                 self.log_f.close()
-            d = os.path.join(LOG_DIR, slug(USER))
+            d = os.path.join(LOG_DIR, self.user)
             os.makedirs(d, exist_ok=True)
             path = os.path.join(d, f"{day}.csv")
             new = not os.path.exists(path)
@@ -210,7 +500,7 @@ class FocusApp(tk.Tk):
                 self.log_w.writerow(["t", "time", "p", "score", "level", "artifact", "attention", "meditation", "model"])
         self.log_w.writerow([f"{row['t']:.1f}", datetime.fromtimestamp(row["t"]).isoformat(timespec="seconds"),
                              f"{self.clf.p:.3f}" if self.clf.p is not None else "", self.clf.score, level, int(art),
-                             int(row["attention"]), int(row["meditation"]), "attention" if self.clf.fallback else "svm"])
+                             int(row["attention"]), int(row["meditation"]), self.clf.source])
         if self.sec_total % 10 == 0:
             self.log_f.flush()
 
@@ -221,9 +511,11 @@ class FocusApp(tk.Tk):
         self.stream.stop()
         if self.log_f:
             self.log_f.close()
-        counted = max(self.sec_total - self.sec_art, 1)
-        parts = ", ".join(f"{n} {self.sec_level.get(n, 0) / counted * 100:.0f}%" for n in LEVEL_NAMES)
-        print(f"{USER}: {mmss(self.sec_total)} logged: {parts}; longest deep focus {mmss(self.best_deep)}")
+        if self.clf is not None:                     # a session was started (not closed on the name screen)
+            counted = max(self.sec_total - self.sec_art, 1)
+            parts = ", ".join(f"{n} {self.sec_level.get(n, 0) / counted * 100:.0f}%" for n in LEVEL_NAMES)
+            print(f"{self.user} ({self.clf.source}): {mmss(self.sec_total)} logged: {parts}; "
+                  f"longest deep focus {mmss(self.best_deep)}")
         try:
             self.destroy()
         except tk.TclError:
@@ -232,6 +524,7 @@ class FocusApp(tk.Tk):
 
 # ---------------------------------------------------------------- report mode
 def report(day):
+    USER = ARG_USER or current_user() or "user"
     path = os.path.join(LOG_DIR, slug(USER), f"{day}.csv")
     if not os.path.exists(path):
         print(f"no focus log for {USER} on {day}\n  ({path})")

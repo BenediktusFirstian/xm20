@@ -5,15 +5,15 @@ xm20.py baseline - per-user baseline collector for the XM20 headband.
   python xm20.py baseline --sim           # fake data, no band
   python xm20.py baseline --auto alice    # no prompts, runs the protocol, saves, closes (testing)
 
-Protocol (about 90 s)
+Protocol (about 60 s)
   1. contact check      wait until signal quality is good for 3 s in a row
   2. eyes OPEN   20 s   look at the dot, relax           (first 3 s discarded)
   3. eyes CLOSED 20 s   beep to close, double beep to open (first 3 s discarded)
-  4. clench x3          on cue, calibrates the clench threshold
-  5. blink  x3          on cue, calibrates the blink threshold
 Seconds containing a clench, blink, big movement or poor contact are rejected.
+There is no clench / blink calibration: the stream adapts its detection thresholds to the
+user's quiet signal by itself, and Flappy's sensitivity is set in the game with + / -.
 
-Saves profiles/<name>.json (used by the viewer and Flappy), appends
+Saves profiles/<name>.json (used by the viewer and the focus apps), appends
 profiles/history.csv, and makes <name> the current user.
 """
 import math
@@ -34,7 +34,6 @@ AUTO = sys.argv[sys.argv.index("--auto") + 1] if "--auto" in sys.argv and len(sy
 
 EO_S, EC_S, DISCARD_S = 20, 20, 3
 INTRO_S = 4
-N_CLENCH, N_BLINK, CUE_GAP, CUE_WIN = 3, 3, 3.0, 1.5
 CONTACT_GOOD_S, CONTACT_TIMEOUT_S = 3, 60
 
 BG, FG, DIM = "#1e272e", "#f5f6fa", "#808e9b"
@@ -93,8 +92,6 @@ class BaselineApp(tk.Tk):
         self.phase = "name"
         self.phase_t0 = time.time()
         self.samples = {"eo": [], "ec": []}
-        self.peaks = {"clench": {}, "blink": {}}
-        self.cued = set()
         self.good_since = None
         self.force = False
         self.last_sample_t = 0
@@ -109,7 +106,7 @@ class BaselineApp(tk.Tk):
     # ------------------------------------------------------------ screens
     def show_name(self):
         self.instr.config(text="XM20 baseline")
-        self.sub.config(text=f"About 90 seconds: {EO_S} s eyes open, {EC_S} s eyes closed, then {N_CLENCH} clenches and {N_BLINK} blinks.\n"
+        self.sub.config(text=f"About a minute: {EO_S} s eyes open, then {EC_S} s eyes closed.\n"
                              "Sit comfortably, band on bare forehead skin, phone app closed.")
         self.count.config(text="")
         self.name_frame.pack(pady=10)
@@ -127,7 +124,6 @@ class BaselineApp(tk.Tk):
     def set_phase(self, phase):
         self.phase = phase
         self.phase_t0 = time.time()
-        self.cued.clear()
         self.btn.pack_forget()
         self.dot.pack_forget()
         self.bar["value"] = 0
@@ -151,13 +147,6 @@ class BaselineApp(tk.Tk):
             self.instr.config(text="Eyes CLOSED")
             self.sub.config(text="keep them closed, relax your face")
             beep(660, 600)
-        elif phase == "clench":
-            self.instr.config(text="Calibrating clench")
-            self.sub.config(text=f"Clench your jaw firmly for a second each time you see CLENCH ({N_CLENCH} times).")
-            beep(880, 120)
-        elif phase == "blink":
-            self.instr.config(text="Calibrating blink")
-            self.sub.config(text=f"Blink once, deliberately, each time you see BLINK ({N_BLINK} times).")
         elif phase == "done":
             self.finish()
 
@@ -217,26 +206,7 @@ class BaselineApp(tk.Tk):
                 else:
                     beep(880, 150)
                     self.after(250, lambda: beep(880, 150))
-                    self.set_phase("clench")
-        elif self.phase in ("clench", "blink"):
-            n = N_CLENCH if self.phase == "clench" else N_BLINK
-            i = int(el // CUE_GAP)
-            within = el - i * CUE_GAP
-            total = n * CUE_GAP
-            self.bar["value"] = min(100, el / total * 100)
-            if i < n:
-                if within < 1.0:
-                    self.count.config(text=self.phase.upper() + "!", fg=ORANGE)
-                    if i not in self.cued:
-                        self.cued.add(i)
-                        beep(1200 if self.phase == "clench" else 1000, 120)
-                else:
-                    self.count.config(text="relax", fg=DIM)
-                if within < CUE_WIN:
-                    lvl = s.last_hf if self.phase == "clench" else s.last_lf
-                    self.peaks[self.phase][i] = max(self.peaks[self.phase].get(i, 0.0), lvl)
-            if el >= total + 0.5:
-                self.set_phase("blink" if self.phase == "clench" else "done")
+                    self.set_phase("done")
         if self.phase != "done":
             self.after(100, self.tick)
 
@@ -260,21 +230,6 @@ class BaselineApp(tk.Tk):
             quality, advice = "weak", "Small alpha response. Usable, but redo with better contact or a calmer room if results look odd."
         else:
             quality, advice = "no alpha response", "Alpha did not rise with eyes closed. Check band position and contact, then redo."
-        quiet_hf, quiet_lf = s.quiet_levels()
-        quiet_hf, quiet_lf = quiet_hf or 15.0, quiet_lf or 30.0
-
-        def calib(peaks, quiet, factor):
-            vals = sorted(v for v in peaks.values() if v > 0)
-            peak = statistics.median(vals) if vals else 0.0
-            if peak > quiet * 1.5:
-                thr = math.sqrt(quiet * peak)        # geometric mean of quiet and clench
-            else:
-                thr = quiet * factor                 # no usable cue data: keep the default rule
-            sens = max(0.3, min(4.0, thr / (factor * quiet)))
-            return {"quiet": round(quiet, 2), "peak": round(peak, 2), "threshold": round(thr, 2), "sensitivity": round(sens, 2)}
-
-        clench = calib(self.peaks["clench"], quiet_hf, 3.5)
-        blink = calib(self.peaks["blink"], quiet_lf, 4.0)
         profile = {
             "name": self.user,
             "created": datetime.now().isoformat(timespec="seconds"),
@@ -282,8 +237,6 @@ class BaselineApp(tk.Tk):
             "protocol": {"eyes_open_s": EO_S, "eyes_closed_s": EC_S, "discard_s": DISCARD_S, "sim": SIM},
             "eyes_open": res["eo"], "eyes_closed": res["ec"],
             "alpha_reactivity": round(react, 3), "quality": quality,
-            "clench": {"quiet_hf": clench["quiet"], "peak_hf": clench["peak"], "threshold_hf": clench["threshold"], "sensitivity": clench["sensitivity"]},
-            "blink": {"quiet_lf": blink["quiet"], "peak_lf": blink["peak"], "threshold_lf": blink["threshold"], "sensitivity": blink["sensitivity"]},
         }
         path = save_profile(profile)
         self.result = profile
@@ -303,12 +256,9 @@ class BaselineApp(tk.Tk):
             f"alpha/beta       : {eo['relax']:6.2f}      {ec['relax']:6.2f}",
             f"attention        : {eo['attention']:6.0f}      {ec['attention']:6.0f}",
             f"meditation       : {eo['meditation']:6.0f}      {ec['meditation']:6.0f}",
-            "",
-            f"Clench threshold : {clench['threshold']} (quiet {clench['quiet']}, clench {clench['peak']})  -> Flappy sensitivity {clench['sensitivity']}",
-            f"Blink threshold  : {blink['threshold']} (quiet {blink['quiet']}, blink {blink['peak']})",
         ]
         self.instr.config(text=f"Done, {self.user}")
-        self.sub.config(text="This profile is now the current user for the viewer and Flappy.", fg=GREEN if quality == "good" else ORANGE)
+        self.sub.config(text="This profile is now the current user for every XM20 app.", fg=GREEN if quality == "good" else ORANGE)
         self.count.config(text="")
         self.bar.pack_forget()
         self.summary.delete("1.0", "end")

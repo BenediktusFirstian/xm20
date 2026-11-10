@@ -13,8 +13,7 @@ Profile layout (see xm20_baseline.py):
   eyes_open   {mean:{feature:..}, sd:{feature:..}, n, n_rejected}
   eyes_closed {same}
   alpha_reactivity, quality,
-  clench {quiet_hf, peak_hf, threshold_hf, sensitivity}
-  blink  {quiet_lf, peak_lf, threshold_lf, sensitivity}
+  clench, blink   only in profiles made before the baseline dropped the clench / blink calibration
 """
 import csv
 import json
@@ -27,9 +26,14 @@ CURRENT_FILE = os.path.join(PROFILE_DIR, "current.txt")
 HISTORY_FILE = os.path.join(PROFILE_DIR, "history.csv")
 
 
-def _slug(name: str) -> str:
-    s = re.sub(r"[^A-Za-z0-9_\- ]+", "", name).strip().replace(" ", "_")
+def slug(name: str) -> str:
+    """File-safe form of a user's name. The ONE naming rule for profiles, focus data, models and logs,
+    so a person's baseline and focus model always line up."""
+    s = re.sub(r"[^A-Za-z0-9_\- ]+", "", name or "").strip().replace(" ", "_")
     return s or "user"
+
+
+_slug = slug
 
 
 def profile_path(name: str) -> str:
@@ -95,7 +99,8 @@ def _append_history(p: dict):
         "alpha_eo": round(eo.get("Alpha", 0), 4), "alpha_ec": round(ec.get("Alpha", 0), 4),
         "relax_eo": round(eo.get("relax", 0), 3), "engage_eo": round(eo.get("engage", 0), 3),
         "attention_eo": round(eo.get("attention", 0), 1), "meditation_eo": round(eo.get("meditation", 0), 1),
-        "clench_sensitivity": round(p.get("clench", {}).get("sensitivity", 0), 2),
+        # kept so older history.csv files keep their columns; new baselines no longer calibrate clench
+        "clench_sensitivity": round(p["clench"]["sensitivity"], 2) if p.get("clench", {}).get("sensitivity") else "",
         "firmware": p.get("device", {}).get("firmware", ""),
     }
     new = not os.path.exists(HISTORY_FILE)

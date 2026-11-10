@@ -16,8 +16,11 @@ Files
   data/raw/esense.csv    attention, meditation, bands, 1/s   (appended live)
   data/sessions/session_<date>.csv   one analysed row per second (written on close)
 
+No user, profile or focus model: the viewer only shows what the band sends right now. State and mood
+labels are scored against this session's own last few minutes (after a 30 s warm-up).
+
 Caveat: one dry forehead electrode. Band ratios and labels are standard
-heuristics scored against your own baseline, not clinical measurements.
+heuristics, not clinical measurements.
 """
 import collections
 import csv
@@ -32,8 +35,6 @@ import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 
 from xm20.stream import XM20Stream, FS, BANDS
-from xm20.profile import load_profile
-from xm20.focus_model import FocusClassifier, extract_row
 from xm20.paths import SESSION_DIR, RAW_DIR
 
 SIM = "--sim" in sys.argv
@@ -56,7 +57,7 @@ STATE_COLORS = {
     "focused": BLUE, "relaxed": GREEN, "eyes closed (alpha surge)": "#6c5ce7",
     "drowsy": "#8e44ad", "tense": ORANGE, "neutral": GREY,
     "movement / muscle artifact": ORANGE, "poor contact": RED, "no skin contact": RED,
-    "learning your baseline": GREY, "warming up": GREY,
+    "settling in": GREY, "warming up": GREY,
 }
 
 try:
@@ -135,18 +136,6 @@ class Analyzer:
         self.prediction = ""
         self.eyes_closed_since = None
         self.markers = collections.deque(maxlen=60)
-        # per-user baseline from xm20.py baseline, if one exists
-        self.profile = load_profile()
-        self.pm, self.psd, self.alpha_ec = {}, {}, None
-        if self.profile:
-            self.pm = self.profile.get("eyes_open", {}).get("mean", {})
-            self.psd = self.profile.get("eyes_open", {}).get("sd", {})
-            self.alpha_ec = self.profile.get("eyes_closed", {}).get("mean", {}).get("Alpha")
-        # trained focus SVM (xm20.py collect), shown only when a model exists for this user
-        clf = FocusClassifier(self.profile["name"] if self.profile else None)
-        self.focus = clf if clf.model is not None else None
-        self.focus_note = clf.reason or "no focus model: run the focus collector"
-        self._focus_t = 0
 
     def step(self):
         s = self.s
@@ -177,9 +166,6 @@ class Analyzer:
             **rb,
         }
         self.hist.append(m)
-        if self.focus and now - self._focus_t >= 1.0:
-            self._focus_t = now
-            self.focus.update(extract_row(s, now))
         quiet = s.seconds_since_clench() > 2 and m["p2p"] < 600 and m["signal"] < 50
         if quiet:
             for k in self.base:
@@ -190,22 +176,13 @@ class Analyzer:
             self.last_row_t = now
             self.rows.append({**{k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items() if k != "alpha"},
                               "state": self.state, "mood": self.mood,
-                              "blink_rate": round(s.blink_rate(), 1), "clenches": s.clench_count,
-                              "focus_p": round(self.focus.p, 3) if self.focus and self.focus.p is not None else "",
-                              "focus_level": self.focus.level if self.focus else ""})
+                              "blink_rate": round(s.blink_rate(), 1), "clenches": s.clench_count})
         return m, f, X
 
     def _classify(self, m, now):
         s = self.s
-        warm = bool(self.pm) or now - self.t0 > WARMUP_S
-        z = {}
-        for k in self.base:
-            pk = "Alpha" if k == "alpha" else k
-            if pk in self.pm:
-                sd = max(self.psd.get(pk, 0.0), 0.25 * abs(self.pm[pk]), 1e-6)   # floor: 20 s gives a narrow sd
-                z[k] = float((m[k] - self.pm[pk]) / sd)
-            else:
-                z[k] = zscore(m[k], self.base[k])
+        warm = now - self.t0 > WARMUP_S
+        z = {k: zscore(m[k], self.base[k]) for k in self.base}       # against this session's quiet seconds
         if m["signal"] >= 100:
             new = "no skin contact"
         elif m["signal"] >= 50:
@@ -213,13 +190,9 @@ class Analyzer:
         elif s.seconds_since_clench() < 1.5 or m["p2p"] > 600:
             new = "movement / muscle artifact"
         elif not warm:
-            new = "learning your baseline"
+            new = "settling in"
         else:
-            if self.alpha_ec and self.pm.get("Alpha"):
-                mid = 0.5 * (self.pm["Alpha"] + self.alpha_ec)
-                eyes_closed_now = m["alpha"] > mid and m["alpha"] > 1.15 * self.pm["Alpha"]
-            else:
-                eyes_closed_now = z["alpha"] > 1.5 and m["alpha"] > 0.3
+            eyes_closed_now = z["alpha"] > 1.5 and m["alpha"] > 0.3
             if eyes_closed_now:
                 self.eyes_closed_since = self.eyes_closed_since or now
             else:
@@ -315,8 +288,6 @@ class Logger:
 def main():
     stream = XM20Stream(sim=SIM).start()
     an = Analyzer(stream)
-    if an.profile and an.profile.get("clench", {}).get("sensitivity"):
-        stream.sensitivity = an.profile["clench"]["sensitivity"]
     logger = Logger(stream) if LOG else None
     t_end = time.time() + SECONDS if SECONDS else None
 
@@ -463,11 +434,11 @@ def main():
                 elapsed = int(now - an.t0)
                 st = an.state
                 st_label = st.upper()
-                if st == "learning your baseline":
+                if st == "settling in":
                     st_label += f"  {max(0, int(WARMUP_S - elapsed))} s"
                 state_txt.set_text(st_label)
                 state_txt.set_color(STATE_COLORS.get(st, GREY))
-                mood_txt.set_text(f"mood: {an.mood}" if an.mood != "-" else "mood: (after baseline)")
+                mood_txt.set_text(f"mood: {an.mood}" if an.mood != "-" else "mood: (after warm-up)")
                 nums_txt.set_text(f"{m['attention']:>3}  {m['meditation']:>3}")
                 ax_am.set_title(f"Attention {m['attention']}   Meditation {m['meditation']}   (last 3 min)")
                 lines_txt = [
@@ -485,14 +456,10 @@ def main():
                     f"{di.get('manufacturer','?')} {di.get('model','')}  fw {di.get('firmware','?')}",
                     f"run {elapsed//60:02d}:{elapsed%60:02d}   {stream.samples} samples",
                     f"logging {'on' if LOG else 'off'}",
-                    (f"profile {an.profile['name']}  {an.profile.get('created', '')[:10]}  "
-                     f"({an.profile.get('quality', '?')})" if an.profile else "no profile: run the baseline app"),
-                    (f"focus SVM {an.focus.score:>3}%  {an.focus.level.upper()}   (cv {an.focus.meta.get('cv_accuracy', 0)*100:.0f}%)"
-                     if an.focus else an.focus_note),
                     "",
-                    "One forehead channel, scored against",
-                    "your own baseline. Try closing your",
-                    "eyes for 10 s.",
+                    "One forehead channel, raw device data.",
+                    "Labels compare against this session.",
+                    "Try closing your eyes for 10 s.",
                 ]
                 txt.set_text("\n".join(lines_txt))
             fig.canvas.draw_idle()
