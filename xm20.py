@@ -8,7 +8,7 @@ xm20.py - entry point for the XM20 EEG headband toolkit.  Run from the repositor
   python xm20.py viewer               all-in-one live dashboard
   python xm20.py flappy               clench-controlled Flappy Bird
   python xm20.py drone                fly a drone through rings with your focus level
-  python xm20.py adapt                adapt sound (and, next, screen warmth) to sustained focus changes
+  python xm20.py adapt                adapt screen warmth and sound to sustained focus changes
   python xm20.py scan [ADDRESS]       Bluetooth LE scan, or dump one device's services and raw bytes
   python xm20.py train [user]         retrain the focus SVM from saved sessions and print the report
   python xm20.py report [user]        print the saved model's report

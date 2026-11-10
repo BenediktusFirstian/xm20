@@ -8,7 +8,10 @@ xm20.py adapt - Adaptive Focus Environment: gently adapts the room to a SUSTAINE
   python xm20.py adapt --simulate-score spec    # one scenario: dip, spec, flicker, flicker-exit, bad-signal,
                                                 #   signal-lost-while-low, cycles, noisy
   python xm20.py adapt --seconds 600            # stop by itself after 10 min
-  python xm20.py adapt --no-sound               # no audio; --dry-run touches nothing at all
+  python xm20.py adapt --no-sound               # leave out the sound (--no-screen: the screen); --dry-run: both
+  python xm20.py adapt --no-window              # terminal only, without the small Pause / Quit window
+  python xm20.py adapt --demo [FADE_S]          # see and hear default -> low focus -> default in ~40 s, then exit
+  python xm20.py adapt --reset-screen           # screen colours back after a session that was killed
 
 Where the focus number comes from
   The same per-second estimate the focus app and the drone use, from the person's own data
@@ -26,15 +29,19 @@ What it reacts to (all numbers in CONFIG below)
                  stuck warm
   * bad signal : invalid for 30 s -> UNKNOWN (nothing changes); UNKNOWN for 5 min -> back to the default environment
 
-What it changes (build phase 3, first half)
-  * sound  : REAL. A soundscape plays all session (xm20/soundscape.py): brown noise 0.20 by default, an
-             equal-power 20 s crossfade to pink noise 0.25 (or a WAV such as sounds/rain.wav) on LOW_FOCUS. Only this
-             app's own volume, capped at 0.5. It fades out on exit, Ctrl+C, SIGTERM or a crash.
-  * screen : still a dry run; its backend comes next behind the same Environment.apply()/reset().
-  --dry-run touches nothing and --no-sound keeps quiet; either way the action log has the same rows, each marked
-  with whether it really happened.
+What it changes
+  * screen : warms from 6500 K to 4500 K over 90 s on LOW_FOCUS, and back (xm20/screen.py: the Windows gamma ramp,
+             never below 3400 K). Original colours come back on exit, Quit, Ctrl+C, SIGTERM, a crash and when the
+             console window is closed; after a hard kill, the next start (or --reset-screen) restores them from
+             data/adapt_gamma_backup.json. Warns if Night Light or f.lux would fight over the screen.
+  * sound  : a soundscape plays all session (xm20/soundscape.py): brown noise 0.20 by default, an equal-power 20 s
+             crossfade to pink noise 0.25 (or a WAV such as sounds/rain.wav) on LOW_FOCUS. Only this app's own
+             volume, capped at 0.5. It fades out whenever the session ends.
+  --dry-run touches nothing; either way the action log has the same rows, each marked with whether it happened.
 
-  python xm20.py adapt --sound-test [FADE_S]    # hear both soundscapes and the crossfades, then exit
+Window
+  A small always-on-top window shows the state, the smoothed focus and what the room is doing. Pause holds the room
+  as it is until Resume (the focus estimate keeps running); Quit, or closing the window, ends the session.
 
 Log: data/adapt.db (SQLite): windows (one row per second), states, actions, self_reports, sessions.
 """
@@ -48,6 +55,7 @@ import random
 import signal
 import sqlite3
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -195,7 +203,7 @@ class EnvironmentGovernor:
         if want is None or want == self.env:
             return None
         if t < self.paused_until:
-            self.blocked = f"paused for {mmss(self.paused_until - t)}"
+            self.blocked = "paused" if math.isinf(self.paused_until) else f"paused for {mmss(self.paused_until - t)}"
             return None
         while self.changes and t - self.changes[0] >= 3600:
             self.changes.popleft()
@@ -255,17 +263,20 @@ def describe_change(cfg, frm, to):
 
 class Environment:
     """Puts an environment on the actuators. Each actuator is real or a dry run, and the log rows are the same either
-    way: [(actuator, from_value, to_value, dry_run)]. Sound is real when a SoundPlayer is given; the screen is always
-    a dry run until its backend lands."""
+    way: [(actuator, from_value, to_value, dry_run)]. Sound is real when a SoundPlayer is given, the screen when a
+    ScreenWarmth is given."""
 
-    def __init__(self, cfg, sound=None):
+    def __init__(self, cfg, sound=None, screen=None):
         self.cfg = cfg
         self.env = DEFAULT_ENV
         self.sound = sound
+        self.screen = screen
+        self.lock = threading.RLock()          # reset() can come from the console-close handler thread
+        self.closed = False
 
     @property
     def dry_run(self):
-        return self.sound is None              # True while nothing at all is touched
+        return self.sound is None and self.screen is None      # True when nothing at all is touched
 
     def _target(self, env):
         e = self.cfg["environments"][env]
@@ -286,23 +297,38 @@ class Environment:
     def apply(self, env):
         k0 = self._target(self.env)[0]
         k, name, vol = self._target(env)
-        rows = [("screen", f"{k0} K", f"{k} K", True),
+        rows = [("screen", f"{k0} K", f"{k} K", self.screen is None),
                 ("sound", self._sound_label(self.env), self._sound_label(env), self.sound is None)]
-        if self.sound:
-            self.sound.play(name, vol, self.cfg["transitions"]["sound_crossfade_s"])
-        self.env = env
+        with self.lock:
+            if self.closed:
+                return []
+            if self.screen:
+                self.screen.set_kelvin(k, self.cfg["transitions"]["screen_s"])
+            if self.sound:
+                self.sound.play(name, vol, self.cfg["transitions"]["sound_crossfade_s"])
+            self.env = env
         return rows
 
     def reset(self):
-        """Session end (also on Ctrl+C, SIGTERM or a crash): screen back to default, sound faded out and closed."""
-        rows = []
-        if self.env != DEFAULT_ENV:
-            rows.append(("screen", f"{self._target(self.env)[0]} K", f"{self._target(DEFAULT_ENV)[0]} K", True))
-        rows.append(("sound", self._sound_label(self.env), "off", self.sound is None))
-        if self.sound:
-            self.sound.stop(self.cfg["transitions"]["sound_fade_out_s"])
-        self.env = DEFAULT_ENV
-        return rows
+        """Session end (normal exit, Quit, Ctrl+C, SIGTERM, a crash, console closed): the screen's original colours
+        back at once, sound faded out and closed. Safe to call more than once; later calls return no rows."""
+        with self.lock:
+            if self.closed:
+                return []
+            self.closed = True
+            rows = []
+            if self.env != DEFAULT_ENV or (self.screen and self.screen.kelvin != self._target(DEFAULT_ENV)[0]):
+                rows.append(("screen", f"{self._target(self.env)[0]} K", f"{self._target(DEFAULT_ENV)[0]} K",
+                             self.screen is None))
+            rows.append(("sound", self._sound_label(self.env), "off", self.sound is None))
+            try:
+                if self.screen:
+                    self.screen.reset()            # first: it is the one that would otherwise stay wrong
+            finally:
+                if self.sound:
+                    self.sound.stop(self.cfg["transitions"]["sound_fade_out_s"])
+            self.env = DEFAULT_ENV
+            return rows
 
 
 # ------------------------------------------------------------------------------------------------ log
@@ -474,106 +500,263 @@ def simulate(names, cfg=CONFIG, quiet=False):
 
 
 # ------------------------------------------------------------------------------------------------ live
-def run_live(args, cfg=CONFIG):
-    from xm20.stream import XM20Stream
-    from xm20.profile import current_user, set_current, is_shared
-    from xm20.focus_model import FocusClassifier, extract_row, slug
-    from xm20.ui import connection_status
+STATE_COLORS = {FOCUSED: "#05c46b", NEUTRAL: "#0fbcf9", LOW: "#ffa801", UNKNOWN: "#57606f", "PAUSED": "#a55eea"}
 
-    user = slug(args.user or current_user() or "")       # no name at all: the shared "user"
-    if not is_shared(user):
-        set_current(user)
-    clf = FocusClassifier(user)
-    info, own = clf.describe()
-    print(f"Adaptive focus environment  -  {user}" + ("  (simulated band)" if args.sim else ""))
-    print(f"  {info.replace(' · ', ' | ')}")
-    if not own:
-        print("  !! No baseline or focus model for this name: the band's attention score is a weak stand-in.")
-    sound = None if args.dry_run or args.no_sound else open_sound(cfg)
-    env = Environment(cfg, sound)
+
+class LiveSession:
+    """One adapt session on the band. tick() does at most one 1 s step and returns False once it should stop;
+    the terminal loop or the little window drives it. close() always runs and always resets the room."""
+
+    def __init__(self, args, cfg=CONFIG):
+        from xm20.stream import XM20Stream
+        from xm20.profile import current_user, set_current, is_shared
+        from xm20.focus_model import FocusClassifier, slug
+
+        self.args, self.cfg = args, cfg
+        self.user = slug(args.user or current_user() or "")      # no name at all: the shared "user"
+        if not is_shared(self.user):
+            set_current(self.user)
+        self.clf = FocusClassifier(self.user)
+        info, own = self.clf.describe()
+        print(f"Adaptive focus environment  -  {self.user}" + ("  (simulated band)" if args.sim else ""))
+        print(f"  {info.replace(' · ', ' | ')}")
+        if not own:
+            print("  !! No baseline or focus model for this name: the band's attention score is a weak stand-in.")
+        sound = None if args.dry_run or args.no_sound else open_sound(cfg)
+        screen = None if args.dry_run or args.no_screen else open_screen(cfg)
+        self.env = env = Environment(cfg, sound, screen)
+        print_actuators(cfg, env, args)
+        print(f"  dwell {mmss(cfg['dwell_s'])}, cooldown {mmss(cfg['cooldown_s'])}, "
+              f"max {cfg['max_changes_per_hour']} changes/hour, smoothing {cfg['smoothing_tau_s']:.0f} s")
+        print(f"  log: {DB_PATH}    stop with Quit, Ctrl+C or by closing this window\n")
+
+        self.stream = XM20Stream(sim=args.sim).start()
+        self.log = SessionLog(DB_PATH, self.user, self.clf.source, env.dry_run, args.sim, cfg)
+        self.t0 = self.next_t = time.time()
+        self.log.actions(self.t0, env.start(), "session start")
+        self.ad = Adapter(cfg, self.t0)
+        self.stopping = False
+        self.closed = False
+        self.paused = False
+        self.n_valid = self.n_total = 0
+        self.last_print = 0.0
+        self.raw, self.valid, self.has_row = None, False, False
+
+    def stop(self, *_):
+        self.stopping = True
+
+    def toggle_pause(self):
+        """Pause holds the room as it is (no changes) until Resume; the focus estimate keeps running."""
+        now = time.time()
+        self.paused = not self.paused
+        if self.paused:
+            self.ad.gov.pause(now, math.inf)
+        else:
+            self.ad.gov.resume()
+        self.log.action(now, "control", "running" if self.paused else "paused",
+                        "paused" if self.paused else "running", "button", False)
+        print(f"{datetime.fromtimestamp(now):%H:%M:%S}  "
+              + ("PAUSED: no changes until Resume" if self.paused else "RESUMED"))
+
+    def tick(self):
+        from xm20.focus_model import extract_row
+        from xm20.ui import connection_status
+        if self.stopping:
+            return False
+        now = time.time()
+        if self.args.seconds and now - self.t0 >= self.args.seconds:
+            return False
+        if now < self.next_t:
+            return True
+        self.next_t += self.cfg["step_s"]
+        if now - self.next_t > 5:                         # held up (window dragged, PC asleep): don't catch up
+            self.next_t = now + self.cfg["step_s"]
+        cfg, ad, log, env = self.cfg, self.ad, self.log, self.env
+        if self.args.sim:
+            self.stream.sim_state = "focus" if int((now - self.t0) // self.args.sim_period) % 2 == 0 else "relax"
+        _, _, connected, _ = connection_status(self.stream)
+        row = extract_row(self.stream, now) if connected else None
+        raw = self.clf.predict_raw(row) if row else None
+        valid = bool(row) and not row["artifact"] and row["lf"] >= cfg["flat_signal"]
+        self.raw, self.valid, self.has_row = raw, valid, bool(row)
+        transitions, action = ad.step(now, raw if valid else None, valid)
+        self.n_total += 1
+        self.n_valid += valid
+        log.window(now, valid, raw, ad.sm.smooth, ad.sm.state, row)
+        stamp = datetime.fromtimestamp(now).strftime("%H:%M:%S")
+        for t, a, b, why, s in transitions:
+            log.state(t, a, b, why, s)
+            print(f"{stamp}  state  {a} -> {b}   ({why})")
+        if action:
+            t, a, b, why = action
+            rows = env.apply(b)
+            log.actions(t, rows, why)
+            dry = [r[0] for r in rows if r[3]]
+            print(f"{stamp}  ACTION {a} -> {b}: {describe_change(cfg, a, b)}"
+                  + (f"  [dry run: {', '.join(dry)}]" if dry else ""))
+        if env.screen:
+            err = env.screen.take_error()
+            if err:
+                log.action(now, "screen", f"{env.screen.kelvin:.0f} K", "refused", err, False)
+                print(f"{stamp}  !! {err}")
+        if now - self.last_print >= 15:
+            self.last_print = now
+            print(f"{stamp}  " + "  ".join(self.status_bits(now)))
+        return True
+
+    def status_bits(self, now):
+        ad, s = self.ad, self.ad.sm.smooth
+        bits = ["PAUSED" if self.paused else f"{ad.sm.state:9}", f"focus {s:.2f}" if s is not None else "focus --",
+                f"(now {self.raw:.2f})" if self.raw is not None and self.valid else
+                "(artifact)" if self.has_row else "(no signal)", f"env {ad.gov.env}"]
+        if self.env.screen:
+            bits.append(f"screen {self.env.screen.kelvin:.0f} K")
+        pend = ad.sm.pending(now)
+        if pend:
+            bits.append(f"-> {pend[0]} in {mmss(pend[1])}")
+        if ad.gov.blocked and not self.paused:
+            bits.append(f"waiting: {ad.gov.blocked}")
+        bits.append(f"clean {self.n_valid * 100 // max(self.n_total, 1)}%")
+        return bits
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.log.actions(time.time(), self.env.reset(), "session end")
+        finally:
+            self.stream.stop()
+            self.log.close()
+        print(f"\nstopped after {mmss(time.time() - self.t0)}; {self.n_valid}/{self.n_total} clean seconds; "
+              f"screen and sound back to normal. Log: {DB_PATH} (session {self.log.session})")
+
+
+def print_actuators(cfg, env, args):
     d = cfg["environments"][DEFAULT_ENV]
-    if sound:
-        print(f"  SOUND: on ({sound.device()}): {env._sound_label(DEFAULT_ENV)}, fading in. "
+    why = "--dry-run" if args.dry_run else None
+    if env.sound:
+        print(f"  SOUND: on ({env.sound.device()}): {env._sound_label(DEFAULT_ENV)}, fading in. "
               f"This app's own volume only (cap {cfg['limits']['max_volume']}).")
     else:
-        print("  SOUND: dry run (" + ("--dry-run" if args.dry_run else "--no-sound" if args.no_sound else "no audio")
-              + "): changes are printed and logged only.")
-    print(f"  SCREEN: dry run (backend not built yet): stays at {d['kelvin']} K.")
-    print(f"  dwell {mmss(cfg['dwell_s'])}, cooldown {mmss(cfg['cooldown_s'])}, "
-          f"max {cfg['max_changes_per_hour']} changes/hour, smoothing {cfg['smoothing_tau_s']:.0f} s")
-    print(f"  log: {DB_PATH}    Ctrl+C to stop\n")
+        print(f"  SOUND: dry run ({why or ('--no-sound' if args.no_sound else 'no audio')}): logged only.")
+    if env.screen:
+        lo = max(cfg["environments"][cfg["state_env"][LOW]]["kelvin"], cfg["limits"]["min_kelvin"])
+        print(f"  SCREEN: on: {d['kelvin']} K now, warms to {lo} K over {cfg['transitions']['screen_s']} s on "
+              f"sustained low focus; original colours restored on exit.")
+    else:
+        print(f"  SCREEN: dry run ({why or ('--no-screen' if args.no_screen else 'not available')}): logged only.")
 
-    stream = XM20Stream(sim=args.sim).start()
-    log = SessionLog(DB_PATH, user, clf.source, env.dry_run, args.sim, cfg)
-    t0 = time.time()
-    log.actions(t0, env.start(), "session start")
-    ad = Adapter(cfg, t0)
-    stopping = {"flag": False}
 
-    def on_term(*_):
-        stopping["flag"] = True
+def install_console_close_handler(on_close):
+    """Windows: run on_close() when the console window is closed, the user logs off or the PC shuts down (Python
+    gets no signal for those and is killed a few seconds later). Ctrl+C / Ctrl+Break are left to Python."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+    def handler(event):
+        if event in (2, 5, 6):                  # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+            try:
+                on_close()
+            except Exception:
+                pass
+            return True
+        return False
+    fn = handler_type(handler)
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(fn, True)
+    return fn                                   # keep a reference, or ctypes frees the callback
+
+
+def run_live(args, cfg=CONFIG):
+    session = LiveSession(args, cfg)
+    keep = install_console_close_handler(session.env.reset)     # the screen must not stay warm
     try:
-        signal.signal(signal.SIGTERM, on_term)
+        signal.signal(signal.SIGTERM, session.stop)
     except (ValueError, OSError):
         pass
-
-    n_valid = n_total = 0
-    last_print = 0.0
-    next_t = t0
     try:
-        while not stopping["flag"]:
-            now = time.time()
-            if now < next_t:
-                time.sleep(min(0.2, next_t - now))
-                continue
-            next_t += cfg["step_s"]
-            if args.sim:
-                stream.sim_state = "focus" if int((now - t0) // args.sim_period) % 2 == 0 else "relax"
-            _, _, connected, _ = connection_status(stream)
-            row = extract_row(stream, now) if connected else None
-            raw = clf.predict_raw(row) if row else None
-            valid = bool(row) and not row["artifact"] and row["lf"] >= cfg["flat_signal"]
-            transitions, action = ad.step(now, raw if valid else None, valid)
-            n_total += 1
-            n_valid += valid
-            log.window(now, valid, raw, ad.sm.smooth, ad.sm.state, row)
-            stamp = datetime.fromtimestamp(now).strftime("%H:%M:%S")
-            for t, a, b, why, s in transitions:
-                log.state(t, a, b, why, s)
-                print(f"{stamp}  state  {a} -> {b}   ({why})")
-            if action:
-                t, a, b, why = action
-                rows = env.apply(b)
-                log.actions(t, rows, why)
-                dry = [r[0] for r in rows if r[3]]
-                print(f"{stamp}  ACTION {a} -> {b}: {describe_change(cfg, a, b)}"
-                      + (f"  [dry run: {', '.join(dry)}]" if dry else ""))
-            if now - last_print >= 15:
-                last_print = now
-                s = ad.sm.smooth
-                pend = ad.sm.pending(now)
-                bits = [f"{stamp}  {ad.sm.state:9}",
-                        f"focus {s:.2f}" if s is not None else "focus --",
-                        f"(now {raw:.2f})" if raw is not None and valid else "(artifact)" if row else "(no signal)",
-                        f"env {ad.gov.env}"]
-                if pend:
-                    bits.append(f"-> {pend[0]} in {mmss(pend[1])}")
-                if ad.gov.blocked:
-                    bits.append(f"waiting: {ad.gov.blocked}")
-                bits.append(f"clean {n_valid * 100 // max(n_total, 1)}%")
-                print("  ".join(bits))
-            if args.seconds and now - t0 >= args.seconds:
-                break
+        if args.no_window or not run_window(session):
+            while session.tick():
+                time.sleep(0.1)
     except KeyboardInterrupt:
         pass
     finally:
-        try:
-            log.actions(time.time(), env.reset(), "session end")
-        finally:
-            stream.stop()
-            log.close()
-        print(f"\nstopped after {mmss(time.time() - t0)}; {n_valid}/{n_total} clean seconds; "
-              f"environment reset to default, sound off. Log: {DB_PATH} (session {log.session})")
+        session.close()
+        del keep
+
+
+def run_window(session):
+    """A small always-on-top window: state, focus, what the room is doing, Pause / Resume and Quit.
+    Returns False if Tk is not available (the caller then runs in the terminal only)."""
+    try:
+        import tkinter as tk
+        from xm20.ui import BG, FG, DIM, PANEL, FONT
+        root = tk.Tk()
+    except Exception as e:
+        print(f"  (no window: {e}; running in the terminal)")
+        return False
+    root.title(f"XM20 adapt - {session.user}")
+    root.configure(bg=BG)
+    root.attributes("-topmost", True)
+    root.resizable(False, False)
+    state = tk.Label(root, font=(FONT, 20, "bold"), fg="#1e272e", width=16, pady=8)
+    state.pack(fill="x", padx=10, pady=(10, 4))
+    line1 = tk.Label(root, font=(FONT, 11), fg=FG, bg=BG)
+    line1.pack(padx=10)
+    line2 = tk.Label(root, font=(FONT, 10), fg=DIM, bg=BG)
+    line2.pack(padx=10, pady=(0, 8))
+    row = tk.Frame(root, bg=BG)
+    row.pack(pady=(0, 10))
+    style = dict(font=(FONT, 11, "bold"), width=10, relief="flat", bg=PANEL, fg=FG, activebackground="#485460",
+                 activeforeground=FG, cursor="hand2")
+    pause = tk.Button(row, text="Pause", command=session.toggle_pause, **style)
+    pause.pack(side="left", padx=5)
+    tk.Button(row, text="Quit", command=session.stop, **style).pack(side="left", padx=5)
+    root.protocol("WM_DELETE_WINDOW", session.stop)
+    signal.signal(signal.SIGINT, session.stop)            # Ctrl+C in the terminal while Tk owns the main loop
+    errors = []
+
+    def report(exc, val, tb):
+        import traceback
+        traceback.print_exception(exc, val, tb)
+        errors.append(val)
+        session.stop()
+    root.report_callback_exception = report
+
+    def loop():
+        if not session.tick():
+            root.destroy()
+            return
+        now = time.time()
+        ad, env = session.ad, session.env
+        name = "PAUSED" if session.paused else ad.sm.state
+        state.configure(text=name.replace("_", " "), bg=STATE_COLORS.get(name, "#808e9b"))
+        s = ad.sm.smooth
+        focus = f"focus {s:.2f}" if s is not None else "focus --"
+        room = "warm" if ad.gov.env != DEFAULT_ENV else "normal"
+        scr = f"screen {env.screen.kelvin:.0f} K" if env.screen else "screen: dry run"
+        line1.configure(text=f"{focus}   room {room}   {scr}")
+        pend = ad.sm.pending(now)
+        bits = [f"-> {pend[0].replace('_', ' ')} in {mmss(pend[1])}"] if pend else []
+        if ad.gov.blocked and not session.paused:
+            bits.append(f"waiting: {ad.gov.blocked}")
+        if not bits:
+            bits.append(f"clean signal {session.n_valid * 100 // max(session.n_total, 1)}%")
+        line2.configure(text="   ".join(bits))
+        pause.configure(text="Resume" if session.paused else "Pause")
+        root.after(200, loop)
+
+    root.after(0, loop)
+    root.mainloop()
+    import gc
+    del root, state, line1, line2, row, pause, loop, report
+    gc.collect()                    # free Tk here, on its own thread, not later in the band's thread
+    if errors:
+        raise errors[0]
+    return True
 
 
 def open_sound(cfg):
@@ -589,12 +772,38 @@ def open_sound(cfg):
         return None
 
 
-def sound_test(cfg, fade_s):
-    """Play the two soundscapes and the crossfades between them, with shorter fades, then stop."""
-    player = open_sound(cfg)
-    if not player:
+def open_screen(cfg):
+    """ScreenWarmth for the displays, or None (with the reason printed). Warns about Night Light / f.lux."""
+    try:
+        from xm20.screen import ScreenWarmth, display_conflicts
+        screen = ScreenWarmth.open(cfg["limits"]["min_kelvin"])
+    except Exception as e:
+        print(f"  !! screen unavailable: {e}")
+        return None
+    if screen.recovered:
+        print("  !! the screen was still tinted by a session that did not exit cleanly: original colours restored.")
+    for w in display_conflicts():
+        print(f"  !! {w}: it changes the screen colour too and will fight with adapt. Turn it off while adapt runs.")
+    return screen.start()
+
+
+def describe_env(cfg, env):
+    from xm20.soundscape import label
+    e = cfg["environments"][env]
+    return (f"{max(e['kelvin'], cfg['limits']['min_kelvin'])} K, "
+            f"{label(e['sound'])} {min(e['volume'], cfg['limits']['max_volume']):.2f}")
+
+
+def demo(cfg, fade_s, args):
+    """Run the room through default -> low focus -> default with short fades: hear and see both, then stop."""
+    sound = None if args.no_sound else open_sound(cfg)
+    screen = None if args.no_screen else open_screen(cfg)
+    if not sound and not screen:
+        print("nothing to demo: no sound and no screen")
         return 1
-    env = Environment(cfg, player)
+    cfg["transitions"].update(sound_crossfade_s=fade_s, screen_s=fade_s)
+    env = Environment(cfg, sound, screen)
+    keep = install_console_close_handler(env.reset)
     low = cfg["state_env"][LOW]
     t0 = time.time()
 
@@ -603,28 +812,28 @@ def sound_test(cfg, fade_s):
         end = time.time() + seconds
         while time.time() < end:
             time.sleep(min(2.0, max(0.0, end - time.time())))
-            lv = "  ".join(f"{k} {v:.2f}" for k, v in player.mixer.level().items())
-            print(f"         {lv or 'silent'}")
+            bits = [f"screen {screen.kelvin:.0f} K"] if screen else []
+            if sound:
+                bits += [f"{k} {v:.2f}" for k, v in sound.mixer.level().items()]
+            print(f"         {'  '.join(bits)}")
 
-    print(f"Sound test on {player.device()}: crossfades of {fade_s:g} s (live adapt uses "
-          f"{cfg['transitions']['sound_crossfade_s']} s). Ctrl+C to stop.")
+    print(f"Demo: {'screen ' if screen else ''}{'sound ' if sound else ''}with {fade_s:g} s fades "
+          f"(live adapt uses {CONFIG['transitions']['screen_s']} s screen, "
+          f"{CONFIG['transitions']['sound_crossfade_s']} s sound). Ctrl+C to stop.")
     try:
         env.start()
-        hold(cfg["transitions"]["sound_fade_in_s"] + 5, f"default: {env._sound_label(DEFAULT_ENV)}, fading in")
-        cfg_fade = cfg["transitions"]["sound_crossfade_s"]
-        cfg["transitions"]["sound_crossfade_s"] = fade_s
-        try:
-            env.apply(low)
-            hold(fade_s + 6, f"-> {low}: {env._sound_label(low)}, equal-power crossfade")
-            env.apply(DEFAULT_ENV)
-            hold(fade_s + 4, f"-> default: {env._sound_label(DEFAULT_ENV)}")
-        finally:
-            cfg["transitions"]["sound_crossfade_s"] = cfg_fade
+        hold(cfg["transitions"]["sound_fade_in_s"] + 3, f"default: {describe_env(cfg, DEFAULT_ENV)}")
+        env.apply(low)
+        hold(fade_s + 6, f"-> {low}: {describe_env(cfg, low)}")
+        env.apply(DEFAULT_ENV)
+        hold(fade_s + 4, f"-> default: {describe_env(cfg, DEFAULT_ENV)}")
     except KeyboardInterrupt:
         pass
     finally:
         env.reset()
-    print(f"  {mmss(time.time() - t0)}  stopped" + (f" ({player.underruns} audio underruns)" if player.underruns else ""))
+        del keep
+    print(f"  {mmss(time.time() - t0)}  stopped; screen and sound back to normal"
+          + (f" ({sound.underruns} audio underruns)" if sound and sound.underruns else ""))
     return 0
 
 
@@ -636,8 +845,13 @@ def main(argv=None):
     ap.add_argument("--sim-period", type=float, default=480, help="with --sim: seconds per focus / relax phase")
     ap.add_argument("--dry-run", action="store_true", help="touch nothing: log the intended changes only")
     ap.add_argument("--no-sound", action="store_true", help="no audio (sound changes are logged as a dry run)")
-    ap.add_argument("--sound-test", nargs="?", type=float, const=6.0, metavar="FADE_S",
-                    help="play both soundscapes and the crossfades between them (default 6 s fades), then exit")
+    ap.add_argument("--no-screen", action="store_true", help="leave the screen alone (logged as a dry run)")
+    ap.add_argument("--no-window", action="store_true", help="terminal only, no Pause / Quit window")
+    ap.add_argument("--demo", "--sound-test", dest="demo", nargs="?", type=float, const=8.0, metavar="FADE_S",
+                    help="show both environments and the changes between them with short fades (default 8 s), "
+                         "then exit; --no-sound / --no-screen leave one out")
+    ap.add_argument("--reset-screen", action="store_true",
+                    help="put the screen's colours back after a session that did not exit cleanly, then exit")
     ap.add_argument("--simulate-score", nargs="?", const="all", metavar="SCENARIO",
                     help="run scripted scenarios through the state machine instantly: "
                          + ", ".join(SCENARIOS) + " or all")
@@ -650,8 +864,12 @@ def main(argv=None):
         if bad:
             ap.error(f"unknown scenario {bad[0]!r}; choose from {', '.join(SCENARIOS)}")
         return 0 if simulate(names) else 1
-    if args.sound_test is not None:
-        return sound_test(copy.deepcopy(CONFIG), args.sound_test)
+    if args.reset_screen:
+        from xm20.screen import reset_screen
+        print(reset_screen())
+        return 0
+    if args.demo is not None:
+        return demo(copy.deepcopy(CONFIG), args.demo, args)
     run_live(args)
     return 0
 

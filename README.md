@@ -54,7 +54,7 @@ usually only becomes solid after two or three.
 | `python xm20.py viewer` | Dashboard: raw EEG, spectrum, band powers, attention and meditation, derived indices, state and mood estimate, connection banner. Raw device data only: no user, profile or model. `--no-log` skips raw CSV appends, `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
 | `python xm20.py drone` | Focus Drone, a viewer: the drone flies on by itself and its height follows your live focus, with the last minute drawn as a trail behind it. `U` change person, `K` keyboard demo, `P` pause. |
-| `python xm20.py adapt` | Adaptive focus environment: reacts only to sustained focus changes (60 s smoothing, hysteresis, 3 min dwell, 10 min cooldown, max 3 changes/hour). **Sound is live**: brown noise at 0.20 all session, a 20 s equal-power crossfade to pink noise at 0.25 (or a WAV in `sounds/`) on sustained low focus, and back. Only the app's own volume, capped at 0.5; it fades out on exit or Ctrl+C. **The screen is still a dry run** (warming to 4500 K is printed and logged, not done). Everything is logged to `data/adapt.db`. `--user NAME`, `--sim`, `--seconds N`, `--no-sound`, `--dry-run` (touch nothing), `--sound-test [FADE_S]` plays both soundscapes and the crossfades in about 30 s, `--simulate-score [scenario]` runs scripted scenarios instantly. Tests: `python -m unittest discover tests`. |
+| `python xm20.py adapt` | Adaptive focus environment: reacts only to sustained focus changes (60 s smoothing, hysteresis, 3 min dwell, 10 min cooldown, max 3 changes/hour). On sustained low focus the **screen warms** from 6500 K to 4500 K over 90 s (Windows gamma ramp, never below 3400 K) and the **sound** crossfades over 20 s from brown noise at 0.20 to pink noise at 0.25 (or a WAV in `sounds/`); recovery undoes both. Only the app's own volume, capped at 0.5. A small window shows the state with **Pause** (hold the room as it is) and **Quit**. Screen colours and sound are restored on Quit, Ctrl+C, closing the console, or a crash; after a hard kill the next start, or `--reset-screen`, restores them. Warns if Night Light or f.lux is on. Logged to `data/adapt.db`. `--user NAME`, `--sim`, `--seconds N`, `--no-sound`, `--no-screen`, `--no-window`, `--dry-run` (touch nothing), `--demo [FADE_S]` shows both environments in about 35 s, `--simulate-score [scenario]` runs scripted scenarios instantly. Tests: `python -m unittest discover tests`. |
 | `python xm20.py scan [ADDRESS]` | BLE scan, or dump a device's services and 30 s of raw bytes. |
 | `python xm20.py train [user]` | Retrain the focus SVM from saved sessions. |
 | `python xm20.py report [user]` | Print the saved model's report. |
@@ -76,6 +76,7 @@ xm20/
                         hysteresis and the four live levels
   ui.py                 colours, beep, connection status for the Tk apps
   soundscape.py         adapt's sound: seamless looping noise / WAV, equal-power crossfades, own volume only
+  screen.py             adapt's screen warmth: gamma ramp per display, gradual fades, backup and guaranteed reset
   paths.py              where data/ and models/ live
   apps/                 baseline, focus_collect, focus, viewer, flappy, drone, adapt, scan
 launchers/              double-click .bat files (Windows)

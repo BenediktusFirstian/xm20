@@ -164,6 +164,20 @@ class FakeSound:
         self.calls.append(("stop", fade_s))
 
 
+class FakeScreen:
+    def __init__(self):
+        self.calls = []
+        self.kelvin = 6500.0
+
+    def set_kelvin(self, k, fade_s):
+        self.calls.append(("set", k, fade_s))
+        self.kelvin = float(k)
+
+    def reset(self):
+        self.calls.append(("reset",))
+        self.kelvin = 6500.0
+
+
 class EnvironmentRows(unittest.TestCase):
     def test_limits_are_applied(self):
         cfg = copy.deepcopy(CONFIG)
@@ -197,6 +211,28 @@ class EnvironmentRows(unittest.TestCase):
             ("stop", tr["sound_fade_out_s"]),
         ])
         self.assertEqual(env.env, "default")
+
+    def test_screen_follows_the_environment_and_resets_once(self):
+        scr = FakeScreen()
+        env = Environment(CONFIG, FakeSound(), scr)
+        rows = env.apply("low_focus")
+        self.assertEqual([r[3] for r in rows], [False, False])
+        self.assertEqual(scr.calls, [("set", 4500, CONFIG["transitions"]["screen_s"])])
+        self.assertEqual([r[0] for r in env.reset()], ["screen", "sound"])
+        self.assertEqual(scr.calls[-1], ("reset",))
+        self.assertEqual(env.reset(), [])                  # second reset (console-close handler, then finally)
+        self.assertEqual(env.apply("low_focus"), [])       # nothing after the session ended
+        self.assertEqual(scr.calls.count(("reset",)), 1)
+
+    def test_paused_governor_reports_paused_without_crashing(self):
+        ad = Adapter(CONFIG, 0)
+        ad.gov.pause(0, float("inf"))
+        _, _, acts = feed(ad, 0, 1200, 0.1)
+        self.assertEqual(acts, [])
+        self.assertEqual(ad.gov.blocked, "paused")
+        ad.gov.resume()
+        _, _, acts = feed(ad, 1200, 2, 0.1)
+        self.assertEqual([a[2] for a in acts], ["low_focus"])
 
     def test_reset_from_warm_also_logs_the_screen_going_back(self):
         env = Environment(CONFIG)
