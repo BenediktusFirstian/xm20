@@ -53,6 +53,7 @@ usually only becomes solid after two or three.
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Logs to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
 | `python xm20.py viewer` | Dashboard: raw EEG, spectrum, band powers, attention and meditation, derived indices, state and mood estimate, SVM level, connection banner. `--no-log` skips raw CSV appends, `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
+| `python xm20.py drone` | Focus Drone: the drone's height follows your live focus level; fly through rings set at each level. `Enter` take off, `1`/`2`/`3` difficulty, `K` keyboard demo, `P` pause, `--round N` seconds. Scores in `data/drone_scores.csv`. |
 | `python xm20.py scan [ADDRESS]` | BLE scan, or dump a device's services and 30 s of raw bytes. |
 | `python xm20.py train [user]` | Retrain the focus SVM from saved sessions. |
 | `python xm20.py report [user]` | Print the saved model's report. |
@@ -74,7 +75,7 @@ xm20/
                         hysteresis and the four live levels
   ui.py                 colours, beep, connection status for the Tk apps
   paths.py              where data/ and models/ live
-  apps/                 baseline, focus_collect, focus, viewer, flappy, scan
+  apps/                 baseline, focus_collect, focus, viewer, flappy, drone, scan
 launchers/              double-click .bat files (Windows)
 docs/DEVICE.md          what we know about the band: identity, UUIDs, packet format, unknown bytes
 data/                   generated, git-ignored: profiles, focus sessions, logs, raw captures
@@ -107,6 +108,23 @@ Live, the probability is smoothed and mapped to four levels with hysteresis and 
 | focused | 55 to 80% |
 | distracted | 30 to 55% |
 | much distracted | below 30% |
+
+## Focus Drone
+
+`python xm20.py drone` (or `launchers/Drone.bat`) turns the live focus number into altitude: the same smoothed
+probability the focus app shows, from the user's SVM, or the band's attention score when there is no usable model.
+Concentrating raises the drone and relaxing lowers it. Rings scroll in at heights centred on the four focus levels,
+so a round trains switching on purpose: climb into a DEEP FOCUS ring, then let go and sink into a MUCH DISTRACTED
+one eight seconds later. Rings in a row build a multiplier up to x5.
+
+- **Easy** uses only a low and a high lane with wide rings, 10 s apart. **Normal** uses all four levels, 8 s apart.
+  **Hard** has narrower rings, 6.5 s apart.
+- The estimate updates once a second and is smoothed, so the drone answers in two to four seconds, not instantly.
+  The orange arrow at the right edge shows the next ring's height and how many seconds away it is.
+- Before take-off the drone already follows you, which makes a good warm-up and a quick check that the model responds.
+- Clench, blink and poor-contact seconds hold the last value; the round pauses while the band is disconnected.
+- `K` (between rounds) switches to keyboard control with the arrow keys, for demos without the band. Keyboard rounds
+  are saved but never count as a best score. With `--sim`, hold Space to make the simulated brain focus.
 
 ## Honest limits
 
