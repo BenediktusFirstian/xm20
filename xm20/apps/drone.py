@@ -35,7 +35,7 @@ from datetime import datetime
 import pygame
 
 from xm20.stream import XM20Stream
-from xm20.profile import current_user, set_current
+from xm20.profile import current_user, set_current, SHARED, is_shared
 from xm20.focus_model import (FocusClassifier, extract_row, LEVELS, level_index, slug,
                               known_users, user_summary, SOURCE_LABELS)
 from xm20.paths import DATA_DIR
@@ -153,17 +153,16 @@ class Game:
     def ask_name(self):
         self.state = "name"
         self.name_buf = "" if self.user == "user" else self.user
-        self.name_info = user_summary(self.name_buf) if self.name_buf else None
+        self.name_info = user_summary(self.name_buf)
         self.name_pick = -1
 
     def name_key(self, ev):
         """Keys on the name screen. Returns True once a name is confirmed."""
         if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-            if self.name_buf.strip():
-                self.set_user(self.name_buf.strip())
+            self.set_user(self.name_buf.strip() or SHARED)      # no name: fly on the shared "user"
+            if not is_shared(self.user):
                 set_current(self.user)                 # the other apps pre-fill this name next time
-                return True
-            return False
+            return True
         if ev.key == pygame.K_BACKSPACE:
             self.name_buf = self.name_buf[:-1]
         elif ev.key == pygame.K_TAB:
@@ -173,7 +172,7 @@ class Game:
                 self.name_buf = users[self.name_pick]
         elif ev.unicode and ev.unicode.isprintable() and len(self.name_buf) < NAME_MAX:
             self.name_buf += ev.unicode
-        self.name_info = user_summary(self.name_buf) if self.name_buf.strip() else None
+        self.name_info = user_summary(self.name_buf)
         return False
 
     def reset(self):
@@ -559,14 +558,14 @@ def draw_overlay(screen, art, g):
             for text, ok in info["lines"]:
                 lines.append((text, art.f_txt, ZONE[3] if ok else DIM))
             use = SOURCE_LABELS[info["source"]]
-            lines.append(((f"new pilot: flying on the {use}" if info["new"] else f"flying on {use}"),
-                          art.f_mid, WHITE if info["source"] != "attention" else ZONE[1]))
+            lead = "no name: " if not g.name_buf.strip() else "new pilot: " if info["new"] else ""
+            lines.append((f"{lead}flying on {use}", art.f_mid, WHITE if info["source"] != "attention" else ZONE[1]))
         else:
             lines += [("", art.f_txt, DIM)] * 3
         users = known_users()
         lines.append(("", art.f_small, WHITE))
         lines.append((("known: " + "  ".join(users[:6]) + "   (Tab)") if users else "no saved users yet", art.f_small, DIM))
-        lines.append(("type your name, then ENTER", art.f_small, DIM))
+        lines.append(("type your name, then ENTER  (empty = 'user', everyone's shared data)", art.f_small, DIM))
         card(screen, art, lines, 360)
     elif g.state == "ready":
         waiting = not g.keyboard and g.clf.p is None

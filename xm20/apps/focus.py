@@ -30,7 +30,7 @@ import tkinter.font as tkfont
 from datetime import datetime, date
 
 from xm20.stream import XM20Stream
-from xm20.profile import current_user, set_current
+from xm20.profile import current_user, set_current, SHARED, is_shared
 from xm20.focus_model import FocusClassifier, extract_row, slug, LEVELS, known_users, user_summary, SOURCE_LABELS
 from xm20.paths import FOCUS_LOG_DIR as LOG_DIR
 from xm20.ui import BG, FG, DIM, PANEL, ORANGE, RED, GREEN, BLUE, FONT, LEVEL_COLORS, connection_status, mmss
@@ -94,8 +94,9 @@ class FocusApp(tk.Tk):
         f = self.name_frame = tk.Frame(self, bg=BG)
         f.place(relx=0.5, rely=0.42, anchor="center")
         tk.Label(f, text="Focus", bg=BG, fg=FG, font=(FONT, 28, "bold")).pack(anchor="w")
-        tk.Label(f, text="Who is using the band? Your name picks your own baseline and focus model.",
-                 bg=BG, fg=DIM, font=(FONT, 12)).pack(anchor="w", pady=(2, 16))
+        tk.Label(f, text="Who is using the band? Your name picks your own baseline and focus model.\n"
+                         "Leave it empty (or pick 'user') to use the shared data from everyone.",
+                 bg=BG, fg=DIM, font=(FONT, 12), justify="left").pack(anchor="w", pady=(2, 16))
         row = tk.Frame(f, bg=BG)
         row.pack(anchor="w")
         self.name_var = tk.StringVar(value=current_user() or "")
@@ -125,19 +126,17 @@ class FocusApp(tk.Tk):
 
     def show_user_data(self):
         name = self.name_var.get().strip()
-        if not name:
-            for lbl in self.data_lbls:
-                lbl.config(text="")
-            return
-        info = user_summary(name)
+        info = user_summary(name)                    # an empty name is the shared "user"
+        for lbl in self.data_lbls:
+            lbl.config(text="")
         for lbl, (text, ok) in zip(self.data_lbls, info["lines"]):
             lbl.config(text=("✓  " if ok else "–  ") + text, fg=GREEN if ok else DIM)
         use = SOURCE_LABELS[info["source"]]
-        self.data_lbls[2].config(text=(f"new user: will use the {use}" if info["new"] else f"will use {use}"),
-                                 fg=FG if info["source"] != "attention" else ORANGE)
+        lead = "no name: " if not name else "new user: " if info["new"] else ""
+        self.data_lbls[2].config(text=f"{lead}will use {use}", fg=FG if info["source"] != "attention" else ORANGE)
 
     def submit_name(self):
-        name = self.name_var.get().strip()
+        name = self.name_var.get().strip() or SHARED
         if name:
             self.name_frame.destroy()
             self.start_session(name)
@@ -145,7 +144,8 @@ class FocusApp(tk.Tk):
     # ------------------------------------------------------------ session
     def start_session(self, name):
         self.user = slug(name)
-        set_current(self.user)                      # the other apps pre-fill this name next time
+        if not is_shared(self.user):
+            set_current(self.user)                  # the other apps pre-fill this name next time
         self.title(f"XM20 focus  -  {self.user}" + (" (simulation)" if SIM else ""))
         self.clf = FocusClassifier(self.user)
         self.t0 = time.time()

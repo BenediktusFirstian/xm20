@@ -49,11 +49,12 @@ usually only becomes solid after two or three.
 | Command | What it does |
 |---|---|
 | `python xm20.py baseline` | Per-user calibration. Saves `data/profiles/<name>.json` and makes that name the current user. |
-| `python xm20.py collect` | Alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. Options: `--blocks 4`, `--block-s 45`, `--task subtract`. |
+| `python xm20.py collect` | Alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. The start screen picks 2 to 8 blocks and shows what that name already has; every session adds to the same person's earlier ones and the model retrains on all of them (before / after accuracy shown). A first session needs 4+ blocks to train. Options: `--blocks 6` (pre-select, total), `--block-s 45`, `--task subtract`. |
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). Logs to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
 | `python xm20.py viewer` | Dashboard: raw EEG, spectrum, band powers, attention and meditation, derived indices, state and mood estimate, connection banner. Raw device data only: no user, profile or model. `--no-log` skips raw CSV appends, `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
 | `python xm20.py drone` | Focus Drone: the drone's height follows your live focus level; fly through rings set at each level. `Enter` take off, `1`/`2`/`3` difficulty, `U` change pilot, `K` keyboard demo, `P` pause, `--round N` seconds. Scores in `data/drone_scores.csv`. |
+| `python xm20.py adapt` | Adaptive focus environment: reacts only to sustained focus changes (60 s smoothing, hysteresis, 3 min dwell, 10 min cooldown, max 3 changes/hour) by planning a warmer screen and a different soundscape. **Dry run for now**: changes are printed and logged to `data/adapt.db`, nothing on the PC is touched yet. `--user NAME`, `--sim`, `--simulate-score [scenario]` runs scripted scenarios instantly, `--seconds N`. Tests: `python -m unittest discover tests`. |
 | `python xm20.py scan [ADDRESS]` | BLE scan, or dump a device's services and 30 s of raw bytes. |
 | `python xm20.py train [user]` | Retrain the focus SVM from saved sessions. |
 | `python xm20.py report [user]` | Print the saved model's report. |
@@ -107,12 +108,32 @@ under the same name. The focus app and the Focus Drone open with a name screen (
 known users listed) that shows what exists for that name, then use the best source available:
 
 1. **Focus model**, when it is usable (it beats the band's attention score in validation).
-2. **Baseline**, otherwise: each second is compared with that person's resting eyes-open baseline.
+2. **Shared 'user' model**, when the person has no usable model of their own (see below).
+3. **Baseline**, otherwise: each second is compared with that person's resting eyes-open baseline.
    More engagement (beta / (alpha + theta)), less alpha/beta and higher attention than at rest push the
    estimate up; resting reads about 45%.
-3. **Band attention score**, when the person has neither.
+4. **Shared 'user' baseline**, when the person has no baseline either.
+5. **Band attention score**, when there is no data at all.
 
 `python xm20.py models` lists every known user, what data they have and which source the apps will use.
+
+### No name: the shared "user"
+
+`user` is everyone on this band at once. Leave the name empty in focus, drone or adapt (or pick `user`) and the
+apps use it; a new name without data of its own falls back to it too.
+
+- **Shared baseline** (`data/profiles/user.json`): everyone's resting baselines averaged. Baselines with
+  "no alpha response" are left out once a better one exists. Rebuilt after every `baseline`.
+- **Shared model** (`models/user_focus.*`): every person's `collect` sessions pooled into one SVM, rebuilt after
+  every `collect` (or `python xm20.py train user`). It is validated **leave-one-person-out**: each person is held
+  out in turn and scored by a model trained on everyone else, because the question is how it does on someone it has
+  never seen. It is used only with 2+ people and when it beats the band's attention score.
+- With no data from anyone, `user` is the band's own attention score, which is NeuroSky's algorithm tuned on
+  their population data.
+- `user` is reserved: baseline and collect refuse it, and choosing it never changes the "current user".
+
+A shared model is weaker than a personal one, because heads and electrode positions differ; it is the best
+guess for someone the toolkit has never met.
 The viewer has no user: it only shows the band's live data. Flappy only uses jaw clenches.
 
 Live, the probability is smoothed and mapped to four levels with hysteresis and a 2 s dwell:

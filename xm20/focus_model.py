@@ -35,7 +35,7 @@ import numpy as np
 
 from .stream import FS, BANDS
 from .features import features
-from .profile import current_user, load_profile, list_profiles, slug as _profile_slug
+from .profile import current_user, load_profile, list_profiles, profile_path, SHARED, is_shared, slug as _profile_slug
 from .paths import FOCUS_DATA_DIR as DATA_DIR, MODEL_DIR
 
 SESSIONS_INDEX = os.path.join(DATA_DIR, "sessions.csv")
@@ -176,23 +176,36 @@ def load_meta(user):
 
 # ---------------------------------------------------------------- training
 def train(user):
+    """Train one person's model from all of their sessions. "user" trains the shared model instead."""
+    if is_shared(user):
+        meta = train_shared()
+        if meta is None:
+            raise ValueError("no focus sessions from anyone yet: run xm20.py collect with your own name first")
+        return meta
+    rows = load_rows(user)
+    clean = clean_rows(rows)
+    if not clean:
+        raise ValueError(f"no training data for {user}: run xm20.py collect first")
+    blocks = np.array([f"{r['session']}#{int(r['block'])}" for r in clean])
+    return _fit_and_save(slug(user), rows, clean, cv_groups=blocks, blocks=blocks,
+                         extra={"validation": "leave-blocks-out"})
+
+
+def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
+    """Grid-search, validate (GroupKFold over cv_groups), fit the final calibrated SVM and save it under name."""
     from sklearn.model_selection import GroupKFold, cross_val_predict
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
     from sklearn.svm import SVC
     import joblib
 
-    rows = load_rows(user)
-    clean = clean_rows(rows)
-    if not clean:
-        raise ValueError(f"no training data for {user}: run xm20.py collect first")
     X = np.array([[r[k] for k in MODEL_FEATURES] for r in clean], dtype=float)
     y = np.array([LABELS.index(r["label"]) for r in clean])
-    groups = np.array([f"{r['session']}#{int(r['block'])}" for r in clean])
-    uniq = sorted(set(groups))
+    groups = np.asarray(cv_groups)
+    uniq = sorted(set(blocks))
     if len(uniq) < 4 or len(set(y)) < 2:
         raise ValueError(f"need at least 2 focus and 2 relax blocks with clean data, have {len(uniq)} blocks")
-    cv = GroupKFold(n_splits=min(len(uniq), 8))
+    cv = GroupKFold(n_splits=min(len(set(groups)), 8))
 
     best = None
     for C in (0.5, 1, 2, 5, 10):
@@ -214,7 +227,7 @@ def train(user):
     # drift in the way, so it is optimistic, but with only 4 blocks leave-blocks-out can read below chance.
     tr_idx, te_idx = [], []
     for g in uniq:
-        idx = sorted((i for i in range(len(clean)) if groups[i] == g), key=lambda i: clean[i]["t"])
+        idx = sorted((i for i in range(len(clean)) if blocks[i] == g), key=lambda i: clean[i]["t"])
         h = len(idx) // 2
         tr_idx += idx[:h]
         te_idx += idx[h:]
@@ -249,7 +262,7 @@ def train(user):
             final = make_pipeline(StandardScaler(), SVC(C=best["C"], gamma=best["gamma"], class_weight="balanced", probability=True))
             final.fit(X, y)
     meta = {
-        "user": slug(user), "trained": datetime.now().isoformat(timespec="seconds"),
+        "user": name, "trained": datetime.now().isoformat(timespec="seconds"),
         "n_sessions": len(per_session), "n_blocks": len(uniq), "n_rows": len(rows), "n_clean": len(clean),
         "n_focus": int((y == 1).sum()), "n_relax": int((y == 0).sum()),
         "cv_accuracy": best["acc"], "cv_confusion": cm, "per_session": per_session,
@@ -258,11 +271,100 @@ def train(user):
         "C": best["C"], "gamma": best["gamma"],
         "top_features": top, "features": MODEL_FEATURES,
     }
+    meta.update(extra)
+    if "people" in extra:                     # shared model: accuracy on each person while they were held out
+        meta["per_person"] = {}
+        for p in extra["people"]:
+            idx = np.array([r.get("person") == p for r in clean])
+            if idx.any():
+                meta["per_person"][p] = {"rows": int(idx.sum()), "acc": float((pred[idx] == y[idx]).mean())}
+    meta["usable"] = meta["usable"] and extra.get("usable", True)
     os.makedirs(MODEL_DIR, exist_ok=True)
-    joblib.dump({"pipeline": final, "features": MODEL_FEATURES, "meta": meta}, model_path(user))
-    with open(meta_path(user), "w", encoding="utf-8") as fh:
+    joblib.dump({"pipeline": final, "features": MODEL_FEATURES, "meta": meta}, model_path(name))
+    with open(meta_path(name), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
     return meta
+
+
+# ---------------------------------------------------------------- the shared "user"
+# "user" is everyone at once: its baseline is the average of every person's resting baseline, and its focus model
+# is trained on every person's collect sessions pooled together. Apps use it when no name is given, and for a
+# name that has no usable data of its own. It is rebuilt after every baseline and every collect session.
+def people(with_sessions=False):
+    """Real people (never the shared "user"), optionally only those with focus sessions."""
+    if with_sessions:
+        names = [d for d in os.listdir(DATA_DIR) if os.path.isdir(os.path.join(DATA_DIR, d))] if os.path.isdir(DATA_DIR) else []
+    else:
+        names = known_users()
+    return sorted((n for n in names if not is_shared(n)), key=str.lower)
+
+
+def build_shared_baseline():
+    """Average everyone's resting baselines into profiles/user.json. Returns the profile, or None if nobody has one.
+    Baselines with no alpha response are left out when at least one better one exists. The spread includes how
+    much people differ from each other, so the shared baseline reacts a little less than a personal one."""
+    path = profile_path(SHARED)
+    profs = [(n, load_profile(n)) for n in list_profiles() if not is_shared(n)]
+    profs = [(n, p) for n, p in profs if p and baseline_reference(p)]
+    trusted = [(n, p) for n, p in profs if p.get("quality") in ("good", "weak")]
+    use = trusted or profs
+    if not use:
+        if os.path.exists(path):
+            os.remove(path)
+        return None
+    shared = {"name": SHARED, "created": datetime.now().isoformat(timespec="seconds"),
+              "quality": f"shared by {len(use)} {'person' if len(use) == 1 else 'people'}" + ("" if trusted else ", unverified"),
+              "shared_from": [n for n, _ in use]}
+    for cond in ("eyes_open", "eyes_closed"):
+        means = [p.get(cond, {}).get("mean", {}) for _, p in use]
+        sds = [p.get(cond, {}).get("sd", {}) for _, p in use]
+        keys = set.intersection(*(set(m) for m in means)) if means else set()
+        mean = {k: float(np.mean([m[k] for m in means])) for k in keys}
+        sd = {k: float(math.sqrt(np.mean([s.get(k, 0.0) ** 2 for s in sds]) + np.var([m[k] for m in means]))) for k in keys}
+        shared[cond] = {"mean": mean, "sd": sd, "n": int(sum(p.get(cond, {}).get("n", 0) for _, p in use))}
+    shared["alpha_reactivity"] = float(np.mean([p.get("alpha_reactivity", 0.0) for _, p in use]))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(shared, fh, indent=2)
+    return shared
+
+
+def train_shared():
+    """Pool every person's clean collect data into models/user_focus.*. Validated leave-ONE-PERSON-out, because
+    the question is how it does on someone it has never seen; usable only with 2+ people. None if nobody has data."""
+    rows, clean = [], []
+    for p in people(with_sessions=True):
+        r = load_rows(p)
+        for row in r:
+            row["person"] = p
+            row["session"] = f"{p}/{row['session']}"
+        rows += r
+        clean += clean_rows(r)
+    who = sorted({r["person"] for r in clean}, key=str.lower)
+    if not clean:
+        for f in (model_path(SHARED), meta_path(SHARED)):
+            if os.path.exists(f):
+                os.remove(f)
+        return None
+    blocks = np.array([f"{r['session']}#{int(r['block'])}" for r in clean])
+    if len(who) >= 2:
+        groups, validation = np.array([r["person"] for r in clean]), "leave-one-person-out"
+    else:
+        groups, validation = blocks, "leave-blocks-out (one person only: not yet tested on anyone new)"
+    return _fit_and_save(SHARED, rows, clean, cv_groups=groups, blocks=blocks,
+                         extra={"validation": validation, "people": who, "usable": len(who) >= 2})
+
+
+def rebuild_shared():
+    """Rebuild the shared baseline and model. Returns (baseline or None, model meta or None, error text or None)."""
+    base = build_shared_baseline()
+    try:
+        return base, train_shared(), None
+    except ValueError as e:
+        for f in (model_path(SHARED), meta_path(SHARED)):      # too little pooled data: drop a stale model
+            if os.path.exists(f):
+                os.remove(f)
+        return base, None, str(e)
 
 
 def model_usable(meta):
@@ -292,12 +394,15 @@ def verdict(meta):
 def format_report(meta):
     cm = meta["cv_confusion"]
     within = meta.get("within_split_accuracy")
+    title = (f"Shared focus model 'user' ({len(meta['people'])} {'person' if len(meta['people']) == 1 else 'people'}: "
+             f"{', '.join(meta['people'])})" if "people" in meta else f"Focus model for {meta['user']}")
     lines = [
-        f"Focus model for {meta['user']}   trained {meta['trained'][:16].replace('T', ' ')}",
+        f"{title}   trained {meta['trained'][:16].replace('T', ' ')}",
         f"  data   : {meta['n_sessions']} session(s), {meta['n_blocks']} blocks, {meta['n_rows']} rows, "
         f"{meta['n_clean']} clean ({meta['n_focus']} focus / {meta['n_relax']} relax)",
-        f"  SVM    : leave-blocks-out accuracy {meta['cv_accuracy']*100:.1f}%   (C={meta['C']}, gamma={meta['gamma']})"
-        + ("   <- harsh with only 4 blocks, can read below 50%" if meta["n_blocks"] <= 4 else ""),
+        f"  SVM    : {meta.get('validation', 'leave-blocks-out')} accuracy {meta['cv_accuracy']*100:.1f}%   "
+        f"(C={meta['C']}, gamma={meta['gamma']})"
+        + ("   <- harsh with only 4 blocks, can read below 50%" if meta["n_blocks"] <= 4 and "people" not in meta else ""),
         f"           within-block split (optimistic): {within*100:.1f}%" if within is not None else "           within-block split: n/a",
         f"  bar    : band attention score alone, best threshold: {meta['attention_only_accuracy']*100:.1f}%",
         f"  apps   : {'will USE this model' if meta.get('usable') else 'will NOT use this model yet (attention score instead)'}",
@@ -305,8 +410,12 @@ def format_report(meta):
         f"      actual relax              {cm[0][0]:>13}   {cm[0][1]:>15}",
         f"      actual focus              {cm[1][0]:>13}   {cm[1][1]:>15}",
     ]
-    for s, v in meta["per_session"].items():
-        lines.append(f"  session {s}: {v['acc']*100:.0f}% over {v['rows']} rows")
+    if meta.get("per_person"):
+        for p, v in meta["per_person"].items():
+            lines.append(f"  {p}, while held out: {v['acc']*100:.0f}% over {v['rows']} rows")
+    else:
+        for s, v in meta["per_session"].items():
+            lines.append(f"  session {s}: {v['acc']*100:.0f}% over {v['rows']} rows")
     feats = ", ".join(f"{k} ({'+' if v > 0 else ''}{v:.1f})" for k, v in meta["top_features"][:6])
     lines.append(f"  most separating features (d, + = higher when focused): {feats}")
     lines.append(f"  verdict: {verdict(meta)}")
@@ -319,7 +428,14 @@ def format_report(meta):
 #   1. "svm"       their trained focus model, when it is usable (see model_usable)
 #   2. "baseline"  their eyes-open baseline: how far engagement / alpha-beta / attention move from rest
 #   3. "attention" the band's own attention score, when there is neither
-SOURCE_LABELS = {"svm": "your focus model", "baseline": "your baseline", "attention": "band attention score"}
+#   then the shared "user" (everyone pooled), for anyone without usable data of their own:
+#   4. "user_svm"      the shared focus model, when it is usable (2+ people, tested on people it had not seen)
+#   5. "user_baseline" the shared baseline (everyone's resting baselines averaged)
+# The order is: own model > shared model > own baseline > shared baseline > attention. A model that was tested
+# on held-out people beats a hand-weighted baseline rule, even when the baseline is your own.
+SOURCE_LABELS = {"svm": "your focus model", "baseline": "your baseline",
+                 "user_svm": "the shared 'user' model", "user_baseline": "the shared 'user' baseline",
+                 "attention": "the band's attention score"}
 BASELINE_KEYS = ("engage", "relax", "attention")
 BASELINE_WEIGHTS = {"engage": 0.4, "relax": -0.3, "attention": 0.3}    # + = pushes toward focused
 
@@ -355,31 +471,58 @@ def known_users():
     return sorted(names, key=str.lower)
 
 
+def _usable_meta(name):
+    meta = load_meta(name)
+    return meta if meta and model_usable(meta) and meta.get("usable", True) else None
+
+
+def pick_source(name):
+    """(source, own model meta, own baseline ref, shared model meta, shared baseline ref) - the ONE fallback rule."""
+    s = slug(name)
+    own_meta = None if is_shared(s) else _usable_meta(s)
+    own_base = None if is_shared(s) else baseline_reference(load_profile(s))
+    sh_meta = _usable_meta(SHARED)
+    sh_base = baseline_reference(load_profile(SHARED))
+    source = ("svm" if own_meta else "user_svm" if sh_meta else "baseline" if own_base
+              else "user_baseline" if sh_base else "attention")
+    return source, own_meta, own_base, sh_meta, sh_base
+
+
 def user_summary(name):
     """What data exists for this person and which source the apps will use.
     Returns {"source": ..., "lines": [(text, ok_bool), ...]} for name screens."""
     s = slug(name)
+    source, own_meta, own_base, sh_meta, sh_base = pick_source(s)
+    lines = []
+    if is_shared(s):
+        m = load_meta(SHARED)
+        lines.append((f"shared baseline: {sh_base['quality']}" if sh_base else "shared baseline: nobody has a baseline yet",
+                      bool(sh_base)))
+        if sh_meta:
+            lines.append((f"shared model: {len(sh_meta['people'])} people, {sh_meta['cv_accuracy'] * 100:.0f}% on people "
+                          "it had not seen", True))
+        elif m:
+            lines.append((f"shared model: not used yet ({len(m.get('people', []))} person/people; needs 2+ and to beat "
+                          "the band's attention score)", False))
+        else:
+            lines.append(("shared model: nobody has collected focus data yet", False))
+        return {"slug": s, "source": source, "lines": lines, "new": False, "shared": True}
     prof = load_profile(s)
-    base = baseline_reference(prof)
     meta = load_meta(s)
     n_sess = len(list_sessions(s))
-    lines = []
-    if base:
-        lines.append((f"baseline: {base['created'][:10]}  ({base['quality']})", True))
+    if own_base:
+        lines.append((f"baseline: {own_base['created'][:10]}  ({own_base['quality']})", True))
     else:
         lines.append(("baseline: none yet", False))
-    if meta and model_usable(meta):                     # same test FocusClassifier applies
-        lines.append((f"focus model: {meta['cv_accuracy'] * 100:.0f}% accurate, {meta['n_sessions']} session(s)", True))
-        source = "svm"
+    if own_meta:
+        lines.append((f"focus model: {own_meta['cv_accuracy'] * 100:.0f}% accurate, {own_meta['n_sessions']} session(s)", True))
+    elif meta:
+        lines.append((f"focus model: too weak to use yet ({meta['cv_accuracy'] * 100:.0f}%), collect again", False))
+    elif n_sess:
+        lines.append((f"focus model: {n_sess} session(s) recorded, not trained yet", False))
     else:
-        if meta:
-            lines.append((f"focus model: too weak to use yet ({meta['cv_accuracy'] * 100:.0f}%), collect again", False))
-        elif n_sess:
-            lines.append((f"focus model: {n_sess} session(s) recorded, not trained yet", False))
-        else:
-            lines.append(("focus model: none yet", False))
-        source = "baseline" if base else "attention"
-    return {"slug": s, "source": source, "lines": lines, "new": not (prof or meta or n_sess)}
+        lines.append(("focus model: none yet", False))
+    return {"slug": s, "source": source, "lines": lines, "new": not (prof or meta or n_sess), "shared": False}
 
 
 # ---------------------------------------------------------------- live classifier
@@ -387,24 +530,26 @@ class FocusClassifier:
     """The user's focus estimate from the best data they have: SVM, else baseline, else attention score."""
 
     def __init__(self, user=None, on_th=0.6, off_th=0.4, on_dwell=2, off_dwell=3, ema=0.35):
-        self.user = slug(user or current_user() or "user")
+        self.user = slug(user or current_user() or SHARED)
         self.model, self.features, self.meta = None, MODEL_FEATURES, {}
-        self.reason = ""                      # why the model is not being used, if it exists but is weak
+        self.reason = ""                      # why the person's own model is not being used, if it exists but is weak
         self.baseline = None
-        try:
-            import joblib
-            bundle = joblib.load(model_path(self.user))
-            self.model, self.features, self.meta = bundle["pipeline"], bundle["features"], bundle["meta"]
-            self._focus_col = list(self.model.classes_).index(1)
-        except Exception:
-            self.model = None
-        if self.model is not None and not model_usable(self.meta):
-            self.reason = (f"focus model too weak ({(self.meta.get('cv_accuracy') or 0)*100:.0f}% vs attention "
-                           f"{(self.meta.get('attention_only_accuracy') or 0)*100:.0f}%)")
-            self.model = None
-        if self.model is None:
-            self.baseline = baseline_reference(load_profile(self.user))
-        self.source = "svm" if self.model is not None else "baseline" if self.baseline else "attention"
+        self.source, own_meta, own_base, sh_meta, sh_base = pick_source(self.user)
+        own = load_meta(self.user) if not is_shared(self.user) else None
+        if own and not own_meta:
+            self.reason = (f"your focus model is too weak ({(own.get('cv_accuracy') or 0)*100:.0f}% vs attention "
+                           f"{(own.get('attention_only_accuracy') or 0)*100:.0f}%)")
+        if self.source in ("svm", "user_svm"):
+            try:
+                import joblib
+                bundle = joblib.load(model_path(self.user if self.source == "svm" else SHARED))
+                self.model, self.features, self.meta = bundle["pipeline"], bundle["features"], bundle["meta"]
+                self._focus_col = list(self.model.classes_).index(1)
+            except Exception:  # noqa: BLE001  unreadable model file: fall through to the baselines
+                self.model = None
+                self.source = "baseline" if own_base else "user_baseline" if sh_base else "attention"
+        if self.source in ("baseline", "user_baseline"):
+            self.baseline = own_base if self.source == "baseline" else sh_base
         self.on_th, self.off_th, self.on_dwell, self.off_dwell, self.ema = on_th, off_th, on_dwell, off_dwell, ema
         self.p_raw = None
         self.p = None
@@ -434,15 +579,24 @@ class FocusClassifier:
             why = self.reason or "no focus model yet"
             return (f"Using your baseline from {self.baseline['created'][:10]} ({self.baseline['quality']})  ·  "
                     f"{why}: run the focus collector for a sharper estimate"), True
+        shared = is_shared(self.user)
+        tail = "" if shared else (f"  ·  {self.reason or 'no data of your own yet'}: run the baseline and the focus "
+                                  f"collector as {self.user} for a personal estimate")
+        if self.source == "user_svm":
+            mt = self.meta
+            return (f"Using the shared 'user' model  ·  {len(mt.get('people', []))} people  ·  "
+                    f"{mt.get('cv_accuracy', 0) * 100:.0f}% on people it had not seen" + tail), True
+        if self.source == "user_baseline":
+            return f"Using the shared 'user' baseline  ·  {self.baseline['quality']}" + tail, True
         why = f"{self.reason}, and no baseline" if self.reason else "No baseline or focus model"
-        return (f"{why} for {self.user}: showing the band's attention score. "
+        return (f"{why} for {self.user}, and no shared data yet: showing the band's attention score. "
                 "Run the baseline, then the focus collector."), False
 
     def predict_raw(self, row):
-        if self.source == "svm":
+        if self.source in ("svm", "user_svm"):
             x = np.array([[row[k] for k in self.features]], dtype=float)
             return float(self.model.predict_proba(x)[0][self._focus_col])
-        if self.source == "baseline":
+        if self.source in ("baseline", "user_baseline"):
             return baseline_p(row, self.baseline["ref"])
         return float(row.get("attention", 0)) / 100.0
 

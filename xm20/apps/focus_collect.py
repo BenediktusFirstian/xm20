@@ -2,11 +2,16 @@
 xm20.py collect - collect labelled FOCUS / RELAX data and (re)train the user's SVM.
 
   python xm20.py collect                       # current user (set by the baseline app)
-  python xm20.py collect --blocks 2 --block-s 30
+  python xm20.py collect --blocks 6 --block-s 30
   python xm20.py collect --task subtract       # the older silent-arithmetic focus task
   python xm20.py collect --sim --auto simtest --block-s 8    # headless test
 
-Protocol: contact check, then alternating RELAX / FOCUS blocks (default 2 of each, 30 s, about 2.5 min).
+Protocol: contact check, then alternating RELAX / FOCUS blocks. The start screen picks 2 to 8 blocks in total
+(default 4, 30 s each, about 2.5 min); --blocks N pre-selects it.
+
+Every session adds to the same user's earlier ones: the start screen shows what that name already has, and
+training always uses ALL of their sessions, so short top-up sessions (even 2 blocks) keep improving one model.
+The first session needs at least 4 blocks (2 focus + 2 relax) before a model can be trained.
   FOCUS  (letters) : letters flash one at a time AT the dot; count how often the target letter
                      appears; type your count afterwards. Forces continuous attention with no eye
                      movement, and the answer shows whether you really were on task.
@@ -30,7 +35,9 @@ from datetime import datetime
 
 from xm20.stream import XM20Stream
 from xm20.profile import current_user, list_profiles, load_profile
-from xm20.focus_model import extract_row, save_session, list_sessions, append_session_index, train, format_report
+from xm20.focus_model import (extract_row, save_session, list_sessions, append_session_index, train, format_report,
+                              load_rows, clean_rows, load_meta, slug, rebuild_shared)
+from xm20.profile import is_shared
 from xm20.ui import BG, FG, DIM, PANEL, GREEN, ORANGE, RED, BLUE, FONT, beep, connection_status
 
 
@@ -45,7 +52,9 @@ def arg(flag, default=None, cast=str):
 
 SIM = "--sim" in sys.argv
 AUTO = arg("--auto")
-BLOCKS = arg("--blocks", 2, int)          # per condition: 2 = four blocks in total (the minimum the trainer accepts)
+MIN_BLOCKS, MAX_BLOCKS = 2, 8
+BLOCKS = min(MAX_BLOCKS, max(MIN_BLOCKS, arg("--blocks", 4, int)))   # in total, alternating; the start screen can change it
+TRAIN_MIN_BLOCKS = 4                      # the trainer needs 2 focus + 2 relax clean blocks across all sessions
 BLOCK_S = arg("--block-s", 30.0, float)
 TASK = arg("--task", "letters")           # "letters" or "subtract"
 DISCARD_S, INTRO_S = 3, 5
@@ -98,12 +107,29 @@ class CollectApp(tk.Tk):
         self.entry.grid(row=1, column=0, pady=6, sticky="w")
         tk.Button(self.name_frame, text="Start session", command=self.start, bg=BLUE, fg="white",
                   font=(FONT, 13, "bold"), relief="flat", padx=18, pady=6).grid(row=1, column=1, padx=14)
+        self.entry.bind("<Return>", lambda e: self.start())
+        picker = tk.Frame(self.name_frame, bg=BG)
+        picker.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        tk.Label(picker, text="Blocks", bg=BG, fg=FG, font=(FONT, 12)).pack(side="left", padx=(0, 10))
+        self.block_btns = {}
+        for n in range(MIN_BLOCKS, MAX_BLOCKS + 1):
+            b = tk.Label(picker, text=str(n), bg=PANEL, fg=DIM, font=(FONT, 12, "bold"), width=3, pady=4, cursor="hand2")
+            b.pack(side="left", padx=2)
+            b.bind("<Button-1>", lambda e, n=n: self.set_blocks(n))
+            self.block_btns[n] = b
+        self.user_info = tk.Label(self.name_frame, text="", bg=BG, fg=DIM, font=(FONT, 11), justify="left",
+                                  anchor="w", wraplength=720)
+        self.user_info.grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 0))
         hint = []
         if list_profiles():
             hint.append("baseline profiles: " + ", ".join(list_profiles()))
         if not current_user():
             hint.append("tip: run the baseline app first so every program knows this user")
-        tk.Label(self.name_frame, text="\n".join(hint), bg=BG, fg=DIM, font=(FONT, 10), justify="left").grid(row=2, column=0, columnspan=2, sticky="w")
+        tk.Label(self.name_frame, text="\n".join(hint), bg=BG, fg=DIM, font=(FONT, 10), justify="left").grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.n_blocks = BLOCKS
+        self._prev_cache = {}
+        self.meta_before = None
+        self.name_var.trace_add("write", lambda *a: self.update_name_info())
 
         self.phase = "name"
         self.phase_t0 = time.time()
@@ -138,27 +164,78 @@ class CollectApp(tk.Tk):
 
     # ------------------------------------------------------------ screens
     def show_name(self):
-        total = 2 * BLOCKS * (BLOCK_S + INTRO_S) / 60 + 0.3
-        task = "count a target letter flashing at the dot" if TASK == "letters" else "silent subtraction"
         self.instr.config(text="Focus / relax data collection")
-        self.sub.config(text=f"{BLOCKS} FOCUS and {BLOCKS} RELAX blocks of {BLOCK_S:.0f} s, alternating (about {total:.0f} min).\n"
+        self.count.config(text="")
+        self.canvas.pack_forget()                   # dot, countdown and bar come back in start(); the form needs the room
+        self.count.pack_forget()
+        self.bar.pack_forget()
+        self.name_frame.pack(pady=(24, 10))
+        self.entry.focus_set()
+        self.entry.icursor("end")
+        self.update_name_info()
+
+    def set_blocks(self, n):
+        self.n_blocks = n
+        self.update_name_info()
+
+    def previous_data(self, name):
+        """What this person already has: (sessions, clean blocks, clean seconds, model meta). Cached per name."""
+        s = slug(name)
+        if s not in self._prev_cache:
+            n_sess = len(list_sessions(s))
+            clean = clean_rows(load_rows(s)) if n_sess else []
+            blocks = len({(r["session"], int(r["block"])) for r in clean})
+            self._prev_cache[s] = (n_sess, blocks, len(clean), load_meta(s))
+        return self._prev_cache[s]
+
+    def update_name_info(self):
+        n = self.n_blocks
+        for k, b in self.block_btns.items():
+            b.config(bg=BLUE if k == n else PANEL, fg="white" if k == n else DIM)
+        nf, nr = n // 2, n - n // 2                  # relax or focus gets the odd block; the order alternates per session
+        total = (n * (BLOCK_S + INTRO_S) + nf * 6) / 60
+        task = "count a target letter at the dot" if TASK == "letters" else "silent subtraction"
+        self.sub.config(text=f"{n} blocks of {BLOCK_S:.0f} s, FOCUS and RELAX alternating (about {total:.1f} min).\n"
                              f"Focus = {task}. Relax = breathe with the dot.\n"
                              "Eyes stay on the dot in both. Band on bare skin, phone app closed, face still.", fg=DIM)
-        self.count.config(text="")
-        self.draw_dot()
-        self.name_frame.pack(pady=10)
-        self.entry.focus_set()
+        name = self.name_var.get().strip()
+        if not name:
+            self.user_info.config(text="", fg=DIM)
+            return
+        if is_shared(name):
+            self.user_info.config(text="'user' is the shared model built from everyone's sessions: it cannot "
+                                       "collect data itself. Type your own name.", fg=ORANGE)
+            return
+        n_sess, blocks, secs, meta = self.previous_data(name)
+        if n_sess:
+            model = (f"model {meta['cv_accuracy'] * 100:.0f}% accurate" if meta else "no model trained yet")
+            text = (f"{slug(name)} already has {n_sess} session(s): {blocks} clean blocks, {secs} clean seconds, {model}.\n"
+                    f"This session adds {n} more blocks and the model retrains on all of them.")
+            col = GREEN
+        else:
+            text = f"New data for {slug(name)}: this is the first focus session."
+            col = FG
+        if blocks + n < TRAIN_MIN_BLOCKS:
+            text += (f"\nA model needs at least {TRAIN_MIN_BLOCKS} blocks in total: pick {TRAIN_MIN_BLOCKS - blocks} or more, "
+                     "or this session is only saved for next time.")
+            col = ORANGE
+        self.user_info.config(text=text, fg=col)
 
     def start(self):
         name = self.name_var.get().strip()
         if not name:
             self.sub.config(text="Please type a name first.", fg=ORANGE)
             return
+        if is_shared(name):
+            self.sub.config(text="'user' is the shared model, built from everyone's sessions. Type your own name.",
+                            fg=ORANGE)
+            return
         self.user = name
         previous = len(list_sessions(name))
+        self.meta_before = load_meta(name)
         first = "relax" if previous % 2 == 0 else "focus"
         other = "focus" if first == "relax" else "relax"
-        self.blocks = [first, other] * BLOCKS
+        self.blocks = ([first, other] * MAX_BLOCKS)[:self.n_blocks]
         self.block_i = 0
         self.rows = []
         self.answers = []
@@ -168,7 +245,9 @@ class CollectApp(tk.Tk):
         self.btn.pack_forget()
         self.btn2.pack_forget()
         self.answer.pack_forget()
-        self.bar.pack(pady=(6, 0))
+        self.count.pack(before=self.blocks_lbl)
+        self.canvas.pack(pady=4, before=self.count)
+        self.bar.pack(pady=(6, 0), before=self.blocks_lbl)
         self.set_phase("contact")
 
     def blocks_text(self):
@@ -347,7 +426,7 @@ class CollectApp(tk.Tk):
         append_session_index({
             "session": path.replace("\\", "/").split("/")[-1][:-4], "user": self.user,
             "created": datetime.now().isoformat(timespec="seconds"),
-            "blocks_per_condition": BLOCKS, "block_s": BLOCK_S, "first": self.blocks[0], "task": TASK,
+            "blocks": len(self.blocks), "block_s": BLOCK_S, "first": self.blocks[0], "task": TASK,
             "rows": n, "clean_rows": len(clean), "clean_focus": nf, "clean_relax": nr,
             "task_answers": ";".join(f"{g}/{t}" for t, g in self.answers),
             "sim": int(SIM), "baseline_profile": (prof or {}).get("created", ""),
@@ -362,25 +441,50 @@ class CollectApp(tk.Tk):
 
     def _train_bg(self):
         try:
-            self.train_result = ("ok", train(self.user))
+            result = ("ok", train(self.user))
         except Exception as e:  # noqa: BLE001
-            self.train_result = ("err", f"{type(e).__name__}: {e}")
+            result = ("err", f"{type(e).__name__}: {e}")
+        try:                                       # then the shared "user", which pools everyone's sessions
+            _, meta, err = rebuild_shared()
+            if meta:
+                self.shared_line = (f"Shared 'user' model rebuilt: {len(meta['people'])} "
+                                    f"{'person' if len(meta['people']) == 1 else 'people'}, "
+                                    + (f"{meta['cv_accuracy']*100:.0f}% on people it had not seen"
+                                       + ("" if meta["usable"] else ", not used yet") if len(meta["people"]) >= 2
+                                       else "needs a 2nd person before it is used for anyone else"))
+            else:
+                self.shared_line = f"Shared 'user' model not built: {err or 'no data'}"
+        except Exception as e:  # noqa: BLE001  never lose the person's own result over the shared model
+            self.shared_line = f"Shared 'user' model not updated: {e}"
+        self.train_result = result
 
     def poll_train(self):
         if self.train_result is None:
             self.after(300, self.poll_train)
             return
         kind, res = self.train_result
+        self._prev_cache.clear()
         if kind == "ok":
             report = format_report(res)
+            built = f"Trained on all {res['n_sessions']} session(s), {res['n_blocks']} blocks, {res['n_clean']} clean seconds"
+            before = self.meta_before
+            if before:
+                built += f": {before['cv_accuracy']*100:.0f}% before, {res['cv_accuracy']*100:.0f}% now"
+                report = (f"Before this session: {before['n_sessions']} session(s), {before['n_blocks']} blocks, "
+                          f"{before['cv_accuracy']*100:.1f}%\n\n" + report)
             if res.get("usable"):
-                self.sub.config(text=f"Model trained: {res['cv_accuracy']*100:.0f}% leave-blocks-out. The viewer and the focus app use it now.",
+                self.sub.config(text=f"{built}. The focus app, drone and adapt use it now.",
                                 fg=GREEN if res["cv_accuracy"] >= 0.75 else ORANGE)
             else:
-                self.sub.config(text="Model trained but too weak to use yet. See the verdict below, then collect another session.", fg=ORANGE)
+                self.sub.config(text=f"{built}. Still too weak to use: see the verdict below, then collect another session.", fg=ORANGE)
+        elif "need at least" in res:
+            report = (f"Not enough blocks to train a model yet ({res.split('have ')[-1]}; need {TRAIN_MIN_BLOCKS}: "
+                      "2 focus + 2 relax).\nThis session is saved: the next session for the same name builds on it.")
+            self.sub.config(text="Session saved. Collect another session to reach enough blocks for a model.", fg=ORANGE)
         else:
             report = f"Training failed: {res}\n\nIf scikit-learn is missing:  pip install scikit-learn"
             self.sub.config(text="Data saved, but training failed (see below).", fg=ORANGE)
+        report += f"\n\n{self.shared_line}"
         self.summary.delete("1.0", "end")
         self.summary.insert("1.0", report)
         print(report)

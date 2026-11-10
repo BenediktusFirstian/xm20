@@ -27,7 +27,8 @@ from datetime import datetime
 
 from xm20.stream import XM20Stream, FS
 from xm20.features import features, FEATURE_KEYS
-from xm20.profile import save_profile, list_profiles, current_user, PROFILE_DIR
+from xm20.profile import save_profile, list_profiles, current_user, is_shared, PROFILE_DIR
+from xm20.focus_model import build_shared_baseline
 
 SIM = "--sim" in sys.argv
 AUTO = sys.argv[sys.argv.index("--auto") + 1] if "--auto" in sys.argv and len(sys.argv) > sys.argv.index("--auto") + 1 else None
@@ -116,6 +117,10 @@ class BaselineApp(tk.Tk):
         name = self.name_var.get().strip()
         if not name:
             self.sub.config(text="Please type a name first.", fg=ORANGE)
+            return
+        if is_shared(name):
+            self.sub.config(text="'user' is the shared profile, built from everyone's baselines. Type your own name.",
+                            fg=ORANGE)
             return
         self.user = name
         self.name_frame.pack_forget()
@@ -240,6 +245,11 @@ class BaselineApp(tk.Tk):
         }
         path = save_profile(profile)
         self.result = profile
+        try:
+            shared = build_shared_baseline()          # "user" = everyone's baselines averaged, now including this one
+        except Exception as e:  # noqa: BLE001  never lose a saved baseline over the shared one
+            shared = None
+            print(f"shared 'user' baseline not updated: {e}")
         eo, ec = res["eo"]["mean"], res["ec"]["mean"]
         lines = [
             f"Saved {path}",
@@ -256,6 +266,9 @@ class BaselineApp(tk.Tk):
             f"alpha/beta       : {eo['relax']:6.2f}      {ec['relax']:6.2f}",
             f"attention        : {eo['attention']:6.0f}      {ec['attention']:6.0f}",
             f"meditation       : {eo['meditation']:6.0f}      {ec['meditation']:6.0f}",
+            "",
+            (f"Shared 'user'    : baseline rebuilt, {shared['quality']}" if shared else
+             "Shared 'user'    : not updated"),
         ]
         self.instr.config(text=f"Done, {self.user}")
         self.sub.config(text="This profile is now the current user for every XM20 app.", fg=GREEN if quality == "good" else ORANGE)

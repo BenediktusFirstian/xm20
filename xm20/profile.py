@@ -30,7 +30,16 @@ def slug(name: str) -> str:
     """File-safe form of a user's name. The ONE naming rule for profiles, focus data, models and logs,
     so a person's baseline and focus model always line up."""
     s = re.sub(r"[^A-Za-z0-9_\- ]+", "", name or "").strip().replace(" ", "_")
-    return s or "user"
+    if not s or s.lower() == SHARED:      # "User", "USER" and no name at all are the shared profile
+        return SHARED
+    return s
+
+
+SHARED = "user"     # the shared person: baseline and focus model pooled from everyone (see focus_model.rebuild_shared)
+
+
+def is_shared(name) -> bool:
+    return slug(name) == SHARED
 
 
 _slug = slug
