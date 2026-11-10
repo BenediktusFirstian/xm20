@@ -53,7 +53,7 @@ usually only becomes solid after two or three.
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). Logs to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
 | `python xm20.py viewer` | Dashboard: raw EEG, spectrum, band powers, attention and meditation, derived indices, state and mood estimate, connection banner. Raw device data only: no user, profile or model. `--no-log` skips raw CSV appends, `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
-| `python xm20.py drone` | Focus Drone: the drone's height follows your live focus level; fly through rings set at each level. `Enter` take off, `1`/`2`/`3` difficulty, `U` change pilot, `K` keyboard demo, `P` pause, `--round N` seconds. Scores in `data/drone_scores.csv`. |
+| `python xm20.py drone` | Focus Drone, a viewer: the drone flies on by itself and its height follows your live focus, with the last minute drawn as a trail behind it. `U` change person, `K` keyboard demo, `P` pause. |
 | `python xm20.py adapt` | Adaptive focus environment: reacts only to sustained focus changes (60 s smoothing, hysteresis, 3 min dwell, 10 min cooldown, max 3 changes/hour) by planning a warmer screen and a different soundscape. **Dry run for now**: changes are printed and logged to `data/adapt.db`, nothing on the PC is touched yet. `--user NAME`, `--sim`, `--simulate-score [scenario]` runs scripted scenarios instantly, `--seconds N`. Tests: `python -m unittest discover tests`. |
 | `python xm20.py scan [ADDRESS]` | BLE scan, or dump a device's services and 30 s of raw bytes. |
 | `python xm20.py train [user]` | Retrain the focus SVM from saved sessions. |
@@ -147,20 +147,17 @@ Live, the probability is smoothed and mapped to four levels with hysteresis and 
 
 ## Focus Drone
 
-`python xm20.py drone` (or `launchers/Drone.bat`) turns the live focus number into altitude: the same smoothed
-probability the focus app shows, from the pilot's own data (see "One person, one name"). `U` between rounds changes pilot.
-Concentrating raises the drone and relaxing lowers it. Rings scroll in at heights centred on the four focus levels,
-so a round trains switching on purpose: climb into a DEEP FOCUS ring, then let go and sink into a MUCH DISTRACTED
-one eight seconds later. Rings in a row build a multiplier up to x5.
+`python xm20.py drone` (or `launchers/Drone.bat`) is a viewer, not a game: it turns the live focus number into
+altitude. It is the same smoothed probability the focus app shows, from that person's data (see "One person, one
+name"). The drone flies on by itself; concentrating raises it and relaxing lowers it.
 
-- **Easy** uses only a low and a high lane with wide rings, 10 s apart. **Normal** uses all four levels, 8 s apart.
-  **Hard** has narrower rings, 6.5 s apart.
+- The coloured trail behind the drone is the last minute of focus, with a mark every 15 s. The left scale names the
+  four levels; the top bar shows the current level, how long it has held, and the share of time in each level.
 - The estimate updates once a second and is smoothed, so the drone answers in two to four seconds, not instantly.
-  The orange arrow at the right edge shows the next ring's height and how many seconds away it is.
-- Before take-off the drone already follows you, which makes a good warm-up and a quick check that the model responds.
-- Clench, blink and poor-contact seconds hold the last value; the round pauses while the band is disconnected.
-- `K` (between rounds) switches to keyboard control with the arrow keys, for demos without the band. Keyboard rounds
-  are saved but never count as a best score. With `--sim`, hold Space to make the simulated brain focus.
+- Clench, blink and poor-contact seconds hold the last value. The view stops while the band is disconnected or
+  still waiting for its first estimate.
+- `U` changes person, `P` pauses, `K` switches to keyboard control with the arrow keys for demos without the band.
+  With `--sim`, hold Space to make the simulated brain focus.
 
 ## Honest limits
 

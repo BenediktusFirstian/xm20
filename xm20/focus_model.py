@@ -501,9 +501,10 @@ def user_summary(name):
         if sh_meta:
             lines.append((f"shared model: {len(sh_meta['people'])} people, {sh_meta['cv_accuracy'] * 100:.0f}% on people "
                           "it had not seen", True))
+        elif m and len(m.get("people", [])) < 2:
+            lines.append((f"shared model: waiting for a 2nd person ({len(m.get('people', []))} so far)", False))
         elif m:
-            lines.append((f"shared model: not used yet ({len(m.get('people', []))} person/people; needs 2+ and to beat "
-                          "the band's attention score)", False))
+            lines.append(("shared model: not used yet (does not beat the band's attention score)", False))
         else:
             lines.append(("shared model: nobody has collected focus data yet", False))
         return {"slug": s, "source": source, "lines": lines, "new": False, "shared": True}

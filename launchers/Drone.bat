@@ -1,7 +1,7 @@
 @echo off
 title XM20 focus drone
 cd /d "%~dp0.."
-echo Focus to climb, relax to sink. Type your name, Enter take off, 1/2/3 difficulty, U change pilot, K keyboard demo, P pause, Esc quit.
+echo Watch your focus as a drone's height, with the last minute as a trail. Type a name (empty = shared 'user'), U change person, K keyboard demo, P pause, Esc quit.
 echo.
 python xm20.py drone %*
 echo.
