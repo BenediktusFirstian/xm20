@@ -17,19 +17,28 @@ The first session needs at least 4 blocks (2 focus + 2 relax) before a model can
                      appears; type your count afterwards. Forces continuous attention with no eye
                      movement, and the answer shows whether you really were on task.
   FOCUS  (typing)  : one short passage slides along a line through the dot; type the letter above
-                     the dot. Only accuracy is scored (wrong keys / keys pressed), never speed;
-                     Backspace fixes a slip but the wrong key still counts. The passage repeats if
-                     someone reaches its end. Only the accuracy is saved, not the typed text.
+                     the dot, accurately and at a steady pace of your own (no rushing). Backspace
+                     fixes a slip but the wrong key still counts. The passage repeats if someone
+                     reaches its end. Scored on accuracy (right keys / keys pressed), net speed
+                     (correct keys a minute, as words of 5 characters) and pauses. Speed is shown,
+                     never pushed: it mostly measures typing skill, the same passage gets faster with
+                     practice, and rushing tenses the muscles the forehead electrode picks up. What
+                     counts for focus is a stop: a pause of 2 s or more (or 3x this block's own median
+                     key gap, for slow typists) marks the seconds inside it as off task, and a block
+                     under 80% accuracy is off task as a whole. Only the scores and the keys pressed
+                     each second are saved, never the typed text.
   RELAX            : the dot slowly grows and shrinks; breathe with it. Eyes stay on the dot.
 Which condition comes first, and which focus task comes first, alternate from session to session.
 
 One feature row per second (the same extract_row the live apps use) goes to
-data/focus/<user>/<timestamp>.csv with its label. The first 3 s of each block and any second
-with a clench, blink, big movement or poor contact are flagged so training skips them.
+data/focus/<user>/<timestamp>.csv with its label. The first 3 s of each block, any second
+with a clench, blink, big movement or poor contact, and any typing second spent in a pause
+(the "lapse" column) are flagged so training skips them.
 At the end the model is retrained on ALL of this user's sessions and the report is shown.
 """
 import math
 import random
+import statistics
 import string
 import sys
 import threading
@@ -80,6 +89,12 @@ LETTER_ON, LETTER_GAP = 0.5, 0.25         # letter task timing
 TARGET_RATE = 0.22
 BREATH_IN, BREATH_OUT = 4.0, 6.0           # relax breathing guide
 ANSWER_TIMEOUT_S = 12
+# Typing: a lapse in attention shows first as the rhythm slowing and stopping, before keys go wrong
+# (Seli et al. 2013; Henríquez et al. 2016), so stops count, not raw speed.
+PAUSE_MIN_S = 2.0          # a stop this long is a pause (the usual cut-off in keystroke-logging research)
+PAUSE_X = 3.0              # ... or 3x this block's own median key gap, if longer, so slow typists are not flagged
+MIN_TYPING_ACC = 80        # a typing block below this accuracy (%) is off task as a whole
+ROW_WINDOW_S = 2.0         # each feature row describes the 2 s of EEG before its time (extract_row)
 
 
 def schedule(n_blocks, previous, task=TASK):
@@ -98,6 +113,46 @@ def schedule(n_blocks, previous, task=TASK):
 def accuracy(keys, errors):
     """Typing accuracy in percent (keys that were right / keys pressed), or None if nothing was typed."""
     return (keys - errors) / keys * 100 if keys else None
+
+
+def pause_threshold(key_times):
+    """How long a stop must last to count as a pause: PAUSE_MIN_S, or PAUSE_X times the median gap between
+    this block's key presses if that is longer (it needs a few presses to know the person's pace)."""
+    gaps = [b - a for a, b in zip(key_times, key_times[1:])]
+    return max(PAUSE_MIN_S, PAUSE_X * statistics.median(gaps)) if len(gaps) >= 5 else PAUSE_MIN_S
+
+
+def typing_stats(key_times, keys, errors, t0, t1):
+    """Score one typing block that ran from t0 to t1. key_times: every key press (Backspace too, it is on-task
+    work); keys / errors: letters typed / letters wrong. Net speed counts correct letters only, 5 to a word.
+    Pauses are (start, end) stops of at least pause_threshold(), including the wait before the first key and
+    after the last one. off_task: nothing typed, or accuracy under MIN_TYPING_ACC."""
+    thr = pause_threshold(key_times)
+    edges = [t0, *key_times, t1]
+    pauses = [(a, b) for a, b in zip(edges, edges[1:]) if b - a >= thr]
+    acc = accuracy(keys, errors)
+    return {"keys": keys, "accuracy": acc, "wpm": (keys - errors) / 5 / (max(t1 - t0, 1e-9) / 60),
+            "threshold": thr, "pauses": pauses, "paused_s": sum(b - a for a, b in pauses),
+            "off_task": acc is None or acc < MIN_TYPING_ACC}
+
+
+def lapse_flags(row_times, stats):
+    """For each feature row of a typing block, True if it must not count as focus: every row of an off-task
+    block, otherwise the rows whose 2 s EEG window is centred inside a pause."""
+    if stats["off_task"]:
+        return [True] * len(row_times)
+    return [any(a < t - ROW_WINDOW_S / 2 < b for a, b in stats["pauses"]) for t in row_times]
+
+
+def typing_summary(stats):
+    """One block's typing result in a few words, e.g. '96% 41 wpm' or '93% 30 wpm, 2 pauses (7 s)'."""
+    if not stats["keys"]:
+        return "nothing typed"
+    text = f"{stats['accuracy']:.0f}% {stats['wpm']:.0f} wpm"
+    n = len(stats["pauses"])
+    if n:
+        text += f", {n} pause{'s' if n > 1 else ''} ({stats['paused_s']:.0f} s)"
+    return text + (", off task" if stats["off_task"] else "")
 
 
 class CollectApp(tk.Tk):
@@ -180,9 +235,10 @@ class CollectApp(tk.Tk):
         self.letters = []
         self.n_targets = 0
         self.answers = []                 # (truth, answered) per letters block
-        self.typing_results = []          # (keys pressed, wrong keys) per typing block
+        self.typing_results = []          # typing_stats() per typing block
         self.type_pos = self.type_keys = self.type_errors = 0
         self.type_marks = []              # right/wrong for each character typed so far (Backspace removes)
+        self.key_times = []               # time of every key press in this typing block, Backspace included
         self.auto_key_t = 0
         self.good_since = None
         self.force = False
@@ -242,6 +298,7 @@ class CollectApp(tk.Tk):
 
     def type_key(self, ch):
         ok = ch == PASSAGE_LOOP[self.type_pos % len(PASSAGE_LOOP)]
+        self.key_times.append(time.time())
         self.type_keys += 1
         self.type_errors += not ok
         self.type_marks.append(ok)
@@ -249,6 +306,7 @@ class CollectApp(tk.Tk):
         self.draw_typing()
 
     def type_backspace(self):
+        self.key_times.append(time.time())       # fixing a slip is still on task, so it is no pause
         if self.type_pos:                        # fixes the text on screen; the wrong key stays counted
             self.type_pos -= 1
             self.type_marks.pop()
@@ -287,8 +345,9 @@ class CollectApp(tk.Tk):
         nf = n // 2                                  # relax or focus gets the odd block; the order alternates per session
         n_letters = {"mixed": (nf + 1) // 2, "letters": nf}.get(TASK, 0)   # each ends with ~6 s to type the count
         total = (n * (BLOCK_S + INTRO_S) + n_letters * 6) / 60
-        task = {"mixed": "count a letter at the dot, or type a short text accurately (they take turns)",
-                "letters": "count a target letter at the dot", "typing": "type a short text accurately",
+        task = {"mixed": "count a letter at the dot, or type a short text accurately and steadily (they take turns)",
+                "letters": "count a target letter at the dot",
+                "typing": "type a short text accurately and steadily",
                 "subtract": "silent subtraction"}[TASK]
         self.sub.config(text=f"{n} blocks of {BLOCK_S:.0f} s, FOCUS and RELAX alternating (about {total:.1f} min).\n"
                              f"Focus = {task}. Relax = breathe with the dot.\n"
@@ -380,9 +439,11 @@ class CollectApp(tk.Tk):
             elif task == "typing":
                 self.type_pos = self.type_keys = self.type_errors = 0
                 self.type_marks = []
+                self.key_times = []
                 self.instr.config(text="Next: FOCUS. Type the text")
                 self.sub.config(text="A line of text slides through the dot: type the letter just above it.\n"
-                                     "Accuracy counts, not speed. Backspace fixes a slip. Eyes on the dot, face still.")
+                                     "Accurately, at your own steady pace: no need to rush, but keep going.\n"
+                                     "Backspace fixes a slip. Eyes on the dot, face still.")
             elif task == "subtract":
                 self.num, self.step = random.randint(300, 999), random.choice((6, 7, 8))
                 self.instr.config(text="Next: FOCUS")
@@ -402,7 +463,7 @@ class CollectApp(tk.Tk):
                 self.after(180, lambda: beep(1100, 120))
             elif task == "typing":
                 self.instr.config(text="FOCUS    type the text above the dot")
-                self.sub.config(text="accuracy, not speed")
+                self.sub.config(text="accurate and steady, no rush")
                 self.canvas.focus_set()          # keys go to the window binding, not a hidden entry box
                 self.draw_typing()
                 self.auto_key_t = time.time() + 0.5
@@ -497,11 +558,12 @@ class CollectApp(tk.Tk):
                 row = extract_row(s, now)
                 if row:
                     row.update(block=self.block_i, label=label, task=task or "", sec_in_block=int(el),
-                               warmup=int(el < DISCARD_S))
+                               warmup=int(el < DISCARD_S), lapse=0,      # typing pauses are set at the block's end
+                               keys=sum(1 for k in self.key_times if k > now - 1) if task == "typing" else "")
                     self.rows.append(row)
                     clean = sum(1 for r in self.rows if r["block"] == self.block_i and not r["artifact"] and not r["warmup"])
                     base = {"relax": "in as it grows, out as it shrinks",
-                            "typing": "accuracy, not speed"}.get(task or label, "eyes on the dot, face still")
+                            "typing": "accurate and steady, no rush"}.get(task or label, "eyes on the dot, face still")
                     self.sub.config(text=f"{base}      clean seconds: {clean}      {int(max(left, 0))} s left")
             if left <= 0:
                 if task == "letters":
@@ -509,7 +571,11 @@ class CollectApp(tk.Tk):
                     self.set_phase("answer")
                 else:
                     if task == "typing":
-                        self.typing_results.append((self.type_keys, self.type_errors))
+                        st = typing_stats(self.key_times, self.type_keys, self.type_errors, self.phase_t0, now)
+                        mine = [r for r in self.rows if r["block"] == self.block_i]
+                        for r, lapse in zip(mine, lapse_flags([r["t"] for r in mine], st)):
+                            r["lapse"] = int(lapse)
+                        self.typing_results.append(st)
                         beep(880, 150)
                     self.next_block()
         elif self.phase == "answer":
@@ -532,7 +598,8 @@ class CollectApp(tk.Tk):
             return
         path = save_session(self.user, self.rows)
         n = len(self.rows)
-        clean = [r for r in self.rows if not r["artifact"] and not r["warmup"]]
+        clean = [r for r in self.rows if not r["artifact"] and not r["warmup"] and not r["lapse"]]
+        lapsed = sum(1 for r in self.rows if r["lapse"] and not r["artifact"] and not r["warmup"])
         nf = sum(1 for r in clean if r["label"] == "focus")
         nr = sum(1 for r in clean if r["label"] == "relax")
         prof = load_profile(self.user)
@@ -541,10 +608,10 @@ class CollectApp(tk.Tk):
             hits = sum(1 for truth, given in self.answers if given is not None and abs(given - truth) <= 1)
             checks.append("letters " + ", ".join(f"{g if g is not None else '-'}/{t}" for t, g in self.answers)
                           + f"  ({hits}/{len(self.answers)} within 1)")
-        typing_acc = [accuracy(k, e) for k, e in self.typing_results]
-        if typing_acc:
-            checks.append("typing " + ", ".join("nothing typed" if a is None else f"{a:.0f}%" for a in typing_acc)
-                          + " accurate")
+        typed = self.typing_results
+        if typed:
+            checks.append("typing " + ";  ".join(typing_summary(st) for st in typed)
+                          + (f"  ({lapsed} s of pauses left out)" if lapsed else ""))
         task_line = ("   task check: " + ";  ".join(checks)) if checks else ""
         append_session_index({
             "session": path.replace("\\", "/").split("/")[-1][:-4], "user": self.user,
@@ -552,8 +619,12 @@ class CollectApp(tk.Tk):
             "blocks": len(self.blocks), "block_s": BLOCK_S, "first": self.blocks[0], "task": TASK,
             "rows": n, "clean_rows": len(clean), "clean_focus": nf, "clean_relax": nr,
             "task_answers": ";".join(f"{g}/{t}" for t, g in self.answers),
-            "typing_accuracy": ";".join("" if a is None else f"{a:.1f}" for a in typing_acc),
-            "typing_keys": ";".join(str(k) for k, _ in self.typing_results),
+            "typing_accuracy": ";".join("" if st["accuracy"] is None else f"{st['accuracy']:.1f}" for st in typed),
+            "typing_keys": ";".join(str(st["keys"]) for st in typed),
+            "typing_wpm": ";".join(f"{st['wpm']:.1f}" for st in typed),
+            "typing_pauses": ";".join(str(len(st["pauses"])) for st in typed),
+            "typing_paused_s": ";".join(f"{st['paused_s']:.1f}" for st in typed),
+            "lapse_rows": lapsed,
             "sim": int(SIM), "baseline_profile": (prof or {}).get("created", ""),
         })
         self.instr.config(text=f"Session saved, {self.user}")

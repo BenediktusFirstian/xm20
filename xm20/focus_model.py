@@ -62,7 +62,8 @@ def level_index(p):
 MODEL_FEATURES = ["Delta", "Theta", "Alpha", "Beta", "Gamma",
                   "relax", "engage", "drowsy", "tension", "tbr", "entropy", "hf", "lf",
                   "attention", "meditation"] + [f"dev_{b}" for b in BANDS]
-ROW_FIELDS = ["t", "session", "block", "label", "task", "sec_in_block", "warmup", "artifact",
+# lapse: a typing second spent in a pause (set by collect); keys: key presses in that second, typing blocks only
+ROW_FIELDS = ["t", "session", "block", "label", "task", "sec_in_block", "warmup", "artifact", "lapse", "keys",
               "signal", "p2p", "clench", "blink"] + MODEL_FEATURES
 
 
@@ -169,7 +170,10 @@ def load_rows(user):
 
 
 def clean_rows(rows):
-    return [r for r in rows if r.get("label") in LABELS and not r.get("artifact") and not r.get("warmup")]
+    """Rows training may use: labelled, and not an artifact, a block's warm-up or a typing pause (sessions saved
+    before the lapse column existed have none, so all their seconds count as before)."""
+    return [r for r in rows if r.get("label") in LABELS and not r.get("artifact") and not r.get("warmup")
+            and not r.get("lapse")]
 
 
 def load_meta(user):

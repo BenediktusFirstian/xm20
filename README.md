@@ -49,7 +49,7 @@ usually only becomes solid after two or three.
 | Command | What it does |
 |---|---|
 | `python xm20.py baseline` | Per-user calibration. Saves `data/profiles/<name>.json` and makes that name the current user. |
-| `python xm20.py collect` | Alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. The start screen picks 2 to 8 blocks and shows what that name already has; every session adds to the same person's earlier ones and the model retrains on all of them (before / after accuracy shown). A first session needs 4+ blocks to train. FOCUS blocks take turns between letter counting and a typing-accuracy test. Options: `--blocks 6` (pre-select, total), `--block-s 45`, `--task letters` / `typing` / `subtract` (one focus task only). |
+| `python xm20.py collect` | Alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. The start screen picks 2 to 8 blocks and shows what that name already has; every session adds to the same person's earlier ones and the model retrains on all of them (before / after accuracy shown). A first session needs 4+ blocks to train. FOCUS blocks take turns between letter counting and a typing test (accuracy, net speed and pauses; seconds spent in a pause are left out of training). Options: `--blocks 6` (pre-select, total), `--block-s 45`, `--task letters` / `typing` / `subtract` (one focus task only). |
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). Logs to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
 | `python xm20.py viewer` | Two live graphs, the raw EEG and the brainwave bands (delta to gamma, share of the signal over the last minute), plus an info panel with a **predicted state** worked out from the raw EEG alone, and the reason for it. No user, profile or model, and nothing saved unless `--log` (raw CSV appends to `data/raw/`). `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
@@ -97,11 +97,17 @@ roughness (muscle energy) and amplitude; the band's own attention, meditation an
 every two focus blocks hold one of each. In the letters task, letters flash at a fixation dot and the user
 counts a target letter, then types the count, so the session knows whether they really were on task. In
 the typing task, one short passage slides along a line through the dot and the user types the letter
-above it. Only accuracy is scored, never speed, and only that number is saved. RELAX blocks are
-breathing with a slowly pulsing dot. All of them keep the eyes on the dot, so the model mostly learns the
-mental difference, not eye movement. Typing does add finger movement and a little reading-ahead, which a
-forehead electrode can pick up. The first 3 s of each block and any second with a
-clench, blink, big movement or poor contact are excluded.
+above it, accurately and at their own steady pace. It is scored on accuracy, net speed (correct letters a
+minute, shown as words a minute) and pauses. Speed is shown but never pushed: raw speed mostly measures
+typing skill, the same passage gets faster with practice, and rushing tenses muscles the forehead
+electrode picks up. A wandering mind shows first as the rhythm slowing and stopping, so a stop of 2 s or
+more (or 3x that block's own median key gap, for slow typists) marks the seconds inside it as off task, and
+a block under 80% accuracy is off task as a whole. Only the scores and the keys pressed each second are
+saved, never the text. RELAX blocks are breathing with a slowly pulsing dot. All of them keep the eyes on
+the dot, so the model mostly learns the mental difference, not eye movement. Typing does add finger
+movement and a little reading-ahead, which a forehead electrode can pick up. The first 3 s of each block,
+any second with a clench, blink, big movement or poor contact, and any typing second spent in a pause are
+excluded.
 
 First every feature is z-scored against the session it came from, because the same person's numbers shift
 from one session to the next (contact, skin, time of day). In training that is each collect session's own

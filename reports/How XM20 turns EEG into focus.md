@@ -171,7 +171,9 @@ the same way.
 **From features to a focus probability (0–1).** It uses the best source that person has (`pick_source()`):
 
 1. **Your focus model.** In `collect` you did FOCUS blocks, which take turns between letter counting and a
-   typing-accuracy test, and RELAX blocks of paced breathing. Each session's rows are first z-scored against that
+   typing test, and RELAX blocks of paced breathing. Seconds where the typing stopped for 2 s or more (or 3x that
+   block's own median key gap) are left out, because a stalled rhythm is the earliest behavioural sign of a
+   wandering mind; typing speed itself is recorded but not used. Each session's rows are first z-scored against that
    session's own average, so a day-to-day shift in the signal is not mistaken for focus. An L1 logistic regression
    then learned one weight per feature (most end up at zero); live, the weighted sum of a second's z-scored features
    goes through an S-curve and comes out as a probability. Live z-scoring uses a running average of this session's
