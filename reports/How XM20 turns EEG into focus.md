@@ -11,16 +11,15 @@ forehead electrode
    ▼
 raw EEG, 256 samples/s  ──►  blink and clench detection (125 ms chunks)
    │
-   ▼  every 0.25 s (viewer) or 1 s (focus apps): the last 2 s = 512 samples
-remove mean → Hann window → FFT → power per 0.5 Hz
+   ▼  every 0.25 s (viewer) or 1 s (focus apps)
+remove mean → Hann window → FFT of 2 s = 512 samples → power per 0.5 Hz
    │
-   ▼
-band shares (delta, theta, alpha, beta, gamma)  →  ratios (engage, relax, drowsy, tension)
+   ├──►  VIEWER: band shares (delta … gamma) → ratios (engage, relax, drowsy, tension)
+   │        → compare with this session's own normal → rule ladder → "focused", "relaxed", "drowsy", ...
    │
-   ├──►  VIEWER: compare with this session's own normal → rule ladder → "focused", "relaxed", "drowsy", ...
-   │
-   └──►  FOCUS / DRONE / ADAPT: ~25 features → z-scored against this session → your model (or baseline rule, or band attention)
-            → probability 0–1 → smoothing → deep focus / focused / distracted / much distracted
+   └──►  FOCUS / DRONE / ADAPT: 9 features from 3–25 Hz plus a muscle term (8 s and 2 s windows)
+            → z-scored against this session → your SVM (or the shared 'user' one, or the band's attention)
+            → probability 0–1 → smoothing → deep focus / focused / distracted / much distracted (lenient)
             → adapt only: 60 s average + 3 min rule → FOCUSED / NEUTRAL / LOW_FOCUS
 ```
 
@@ -52,7 +51,7 @@ contact:
 
 ## 2. The Fourier transform
 
-Code: `spectrum()` and `rel_bands()` in [xm20/features.py](../xm20/features.py); the viewer has its own copy,
+Code: `spectrum()` in [xm20/features.py](../xm20/features.py); the viewer has its own band shares,
 `rel_bands()` in [xm20/apps/viewer.py](../xm20/apps/viewer.py).
 
 The raw line looks like noise, but any signal can be written as a sum of sine waves of different frequencies. The
@@ -69,7 +68,8 @@ Fourier transform answers one question: how much of each frequency is in this st
      a wave.
 5. **Square the size of each value** to get power, the strength of that frequency. Power goes with amplitude squared,
    so a wave twice as tall counts four times as much.
-6. **Add up the power in each band and divide by the total from 1 to 45 Hz.** These are the relative band shares.
+6. **The viewer then adds up the power in each band and divides by the total from 1 to 45 Hz.** These are the relative
+   band shares. The focus apps take a different route from the same spectrum (section 4).
 
 Shares are used instead of absolute power because the units aren't calibrated and contact pressure changes the overall
 loudness from minute to minute. A share ("alpha is 30% of the signal") survives that; an absolute number doesn't.
@@ -99,7 +99,7 @@ The ratios from section 3 then come out as:
 
 Moving power from alpha into beta multiplies `engage` by about 15 and divides `relax` by about 25. The simulated band
 (`--sim`) produces exactly this contrast: its "focus" state lowers the 10 Hz wave and raises the 20 Hz one. Real EEG
-changes far less than this, which is why the apps compare each person with their own baseline instead of using fixed
+changes far less than this, which is why the apps compare each person with their own earlier seconds instead of using fixed
 values.
 
 ## 3. The waves
@@ -112,8 +112,8 @@ values.
 | Beta | 13–30 Hz | Active thinking, alertness, concentration | Its upper part overlaps forehead and jaw muscle |
 | Gamma | 30–45 Hz | Fast processing | At the forehead this is mostly muscle, not brain |
 
-The bands are combined into ratios (`indices()` in [xm20/features.py](../xm20/features.py)), because a ratio shows
-which way the balance tips:
+The viewer combines the bands into ratios (`Analyzer.step()` in [xm20/apps/viewer.py](../xm20/apps/viewer.py)),
+because a ratio shows which way the balance tips:
 
 - **`engage` = β/(α+θ):** the "engagement index" from NASA's 1990s adaptive-automation work (Pope et al. 1995). It
   rises when fast activity outweighs slow and idle activity.
@@ -157,51 +157,64 @@ Code: `extract_row()` and `FocusClassifier` in [xm20/focus_model.py](../xm20/foc
 [focus.py](../xm20/apps/focus.py), [drone.py](../xm20/apps/drone.py) and [adapt.py](../xm20/apps/adapt.py), all with
 the default settings.
 
-**Features.** Every second, `extract_row` takes the same 2 s FFT and adds a few extras, about 25 numbers in all:
+**Features.** Since 2026-11-11 the focus apps leave the eye band (below 3 Hz) and the muscle band (above 25 Hz) out
+of the EEG features, following the caveats in the table above, and measure muscle once, on purpose. Every second,
+`extract_row` makes nine numbers (code in [xm20/features.py](../xm20/features.py)):
 
-- the five band shares and four ratios above
-- the theta/beta ratio
-- spectral entropy: how flat the spectrum is, from 0 (one sharp peak) to 1 (all frequencies equal)
-- roughness and amplitude of the last second
-- the band's own attention and meditation, and the logarithm of its eight band powers
+- **From the last 8 s,** as the median of the 2 s spectra taken every 0.5 s that miss every detected blink and clench:
+  - `exponent` and `offset`: an EEG spectrum falls off roughly as 1/f, a straight line on log-log axes. A robust line
+    fit over 3–25 Hz, with the alpha range left out, gives its slope and level. A steeper slope goes with lower
+    arousal, and the old theta/beta ratio turned out to be mostly a stand-in for this slope.
+  - `theta`, `alpha`, `beta`: how far each band rises above that line. This is the rhythm itself, with the slope
+    taken out.
+  - `engage`: β/(α+θ) as above, with beta capped at 25 Hz.
+- **From the last 2 s:**
+  - `mobility` and `complexity` (Hjorth parameters) of the 3–25 Hz signal: roughly its typical frequency, and how far
+    it is from a single clean wave.
+  - `muscle`: the roughness of the raw signal, the forehead and jaw tension.
 
-The same function produces training rows in `collect` and live rows in the apps, so the model always sees numbers made
-the same way.
+The band's own attention and meditation scores are still read, for logs and as the last fallback, but no longer go
+into the model. A second is an artifact when a blink, a clench, a big swing or poor contact falls anywhere in its
+2 s window. The same function produces training rows in `collect` and live rows in the apps, so the model always sees
+numbers made the same way, and `collect` also saves the raw EEG, so when the features change again, training replays
+the raw signal through the new code instead of needing the sessions collected again.
 
 **From features to a focus probability (0–1).** It uses the best source that person has (`pick_source()`):
 
-1. **Your focus model.** In `collect` you did FOCUS blocks, which take turns between letter counting and a
-   typing test, and RELAX blocks of paced breathing. Seconds where the typing stopped for 2 s or more (or 3x that
-   block's own median key gap) are left out, because a stalled rhythm is the earliest behavioural sign of a
-   wandering mind; typing speed itself is recorded but not used. Each session's rows are first z-scored against that
-   session's own average, so a day-to-day shift in the signal is not mistaken for focus. An L1 logistic regression
-   then learned one weight per feature (most end up at zero); live, the weighted sum of a second's z-scored features
-   goes through an S-curve and comes out as a probability. Live z-scoring uses a running average of this session's
-   clean seconds (15 min time constant), so a state held for a long time slowly drifts towards the middle. It is
-   used only if it beat the band's own attention score in validation. Until 2026-11-11 this was an RBF support
-   vector machine; that version is kept for reading in [xm20/svm.py](../xm20/svm.py).
+1. **Your focus model.** In `collect`, the only calibration step, you did FOCUS blocks, which take turns between
+   letter counting and a typing test, and RELAX blocks of paced breathing. Seconds where the typing stopped for 2 s
+   or more (or 3x that block's own median key gap) are left out, because a stalled rhythm is the earliest behavioural
+   sign of a wandering mind; typing speed itself is recorded but not used. Each session's rows are first z-scored
+   against that session's own average, so a day-to-day shift in the signal is not mistaken for focus. A support
+   vector machine with a radial (RBF) kernel then learned a curved boundary between the two kinds of seconds, with
+   fixed settings rather than a search. Its distance from that boundary becomes a probability through an S-curve
+   fitted on held-out blocks. Live z-scoring uses a running average of this session's clean seconds (15 min time
+   constant), so a state held for a long time slowly drifts towards the middle. The model is used only if it scored
+   at least 60% and did not lose to the band's own attention score in validation; from the second session on, that
+   score comes from a whole session held out. The first SVM version, before the rework, is kept for reading in
+   [xm20/svm.py](../xm20/svm.py); on the morning of 2026-11-11 an L1 logistic regression briefly replaced it.
 2. **The shared "user" model,** pooled from everyone's `collect` sessions, when you have no usable model of your own.
-3. **Your baseline,** from `baseline`: this second compared with your eyes-open rest. More `engage` pushes the score up
-   (weight 0.4), less `relax` pushes it up (weight 0.3), higher band attention pushes it up (weight 0.3); the weighted
-   sum goes through an S-curve, and plain rest reads about 45%.
-4. **The shared baseline,** everyone's resting baselines averaged.
-5. **The band's attention score ÷ 100,** when there is no data at all.
+3. **The band's attention score ÷ 100,** when there is neither.
+
+There is no separate baseline step any more: the session z-scoring does the job the eyes-open baseline used to do.
 
 **Smoothing.** Each new second contributes 35% and the running value 65% (an exponential moving average), so the
-display answers in 2–4 s instead of jumping. Seconds flagged as clench, blink, big movement or poor contact are
-skipped; the last value holds.
+display answers in 2–4 s instead of jumping, on top of the 8 s window of the slow features. Seconds flagged as clench,
+blink, big movement or poor contact are skipped; the last value holds. When fewer than 20 of the last 60 seconds were
+clean, the level becomes "unknown" (the focus app says "Too noisy") rather than a guess from the few seconds left.
 
 **Levels.**
 
 | Level | Smoothed probability |
 |---|---|
-| Deep focus | 0.80 and above |
-| Focused | 0.55–0.80 |
-| Distracted | 0.30–0.55 |
-| Much distracted | below 0.30 |
+| Deep focus | 0.75 and above |
+| Focused | 0.50–0.75 |
+| Distracted | 0.25–0.50 |
+| Much distracted | below 0.25 |
 
-To cross a threshold the value must clear it by 0.04 (hysteresis), and the new level must hold 2 s, so the label does
-not flicker on a boundary.
+The thresholds sit 0.05 below the original 0.30 / 0.55 / 0.80 (`LENIENCY`), so a borderline second counts as the
+better level. To cross a threshold the value must clear it by 0.04 (hysteresis). A higher level must hold 2 s before it
+shows, a lower one 6 s, so the label does not flicker on a boundary and a short dip is not called distraction.
 
 **Adapt** puts a slower layer on top: a 60 s average, its own thresholds (below 0.35 is LOW_FOCUS, above 0.65 is
 FOCUSED), and a 3-minute rule before anything in the room changes.
@@ -214,3 +227,9 @@ activity too (the typing task adds finger movement and reading ahead), not a dir
 literature report was written before collect gained the typing task, so it describes the focus blocks as letter
 counting only. The literature report discusses this and proposes a calibration task
 that labels attention within a task instead (roadmap item B1, a gradual-onset continuous performance task).
+
+The 2026-11-11 rework took these items from that report's roadmap: the artifact flags now cover the whole window (A4),
+muscle is one explicit feature and gamma and `tension` are gone (A6), the band's eSense values are no longer model
+inputs (A7), the 1/f slope and Hjorth parameters are in (B10), and validation lost its self-scoring grid search and
+ungrouped calibration and holds out whole sessions once there are two (most of A2; the block-label permutation test
+is still to do). Blink correction instead of rejection (A5) and the within-task label (B1) are not done.

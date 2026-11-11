@@ -3,8 +3,8 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(ROOT, "data")
-PROFILE_DIR = os.path.join(DATA_DIR, "profiles")        # baseline profiles, one JSON per user
-FOCUS_DATA_DIR = os.path.join(DATA_DIR, "focus")        # labelled focus/relax sessions per user
+PROFILE_DIR = os.path.join(DATA_DIR, "profiles")        # current.txt: the last user's name
+FOCUS_DATA_DIR = os.path.join(DATA_DIR, "focus")        # labelled focus/relax sessions (+ their raw EEG) per user
 FOCUS_LOG_DIR = os.path.join(DATA_DIR, "focus_log")     # per-second live focus logs per user
 RAW_DIR = os.path.join(DATA_DIR, "raw")                 # raw EEG / esense CSV (viewer --log), scan logs
 MODEL_DIR = os.path.join(ROOT, "models")                # trained focus models per user

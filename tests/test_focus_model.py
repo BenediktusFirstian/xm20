@@ -1,9 +1,11 @@
-"""Tests for the focus model: session re-centring, L1 logistic training and the live classifier (no band).
+"""Tests for the focus features, the SVM training, raw-EEG replay and the live classifier (no band).
 
     python -m unittest discover tests
 """
 import json
+import math
 import os
+import random
 import sys
 import tempfile
 import unittest
@@ -12,22 +14,162 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from xm20 import features as ft
 from xm20 import focus_model as fm
+from xm20.stream import FS, XM20Stream
 
 
 def fake_session(rng, session, offset, n_blocks=8, secs=25, t0=0.0):
-    """Rows like collect writes: alternating relax / focus blocks. Focus lowers 'hf' (as in real data); every
-    feature of the whole session is shifted by `offset`, like a change in electrode contact between days."""
+    """Feature rows like collect writes: alternating relax / focus blocks. Focus lowers 'muscle' and raises
+    'engage'; every feature of the whole session is shifted by `offset`, like a change in contact between days."""
     rows = []
     for b in range(n_blocks):
         label = "focus" if b % 2 else "relax"
         for s in range(secs):
             r = {k: float(rng.normal()) + offset for k in fm.MODEL_FEATURES}
-            r["hf"] += -1.0 if label == "focus" else 1.0
+            r["muscle"] += -1.0 if label == "focus" else 1.0
+            r["engage"] += 0.5 if label == "focus" else -0.5
             r["attention"] = float(rng.uniform(0, 100))
             r.update(t=t0 + b * secs + s, session=session, block=b, label=label, artifact=0, warmup=0)
             rows.append(r)
     return rows
+
+
+def fake_eeg(rng, seconds, focus, t0, blinks=()):
+    """Raw samples [(t, value)]: alpha-heavy when relaxed, beta-heavy when focus(t); a big blink at each time in
+    `blinks`."""
+    out = []
+    for n in range(int(seconds * FS)):
+        t = t0 + n / FS
+        a, b = (10, 24) if focus(t) else (25, 12)
+        v = a * math.sin(2 * math.pi * 10 * t) + b * math.sin(2 * math.pi * 20 * t) + rng.gauss(0, 12)
+        for bt in blinks:
+            if bt <= t < bt + 0.3:
+                v += 450 * math.sin(math.pi * (t - bt) / 0.3)
+        out.append((t, int(v)))
+    return out
+
+
+def feed(stream, samples, until):
+    """Push every sample up to time `until` into the stream (its detector runs as on the band)."""
+    while feed.i < len(samples) and samples[feed.i][0] <= until:
+        stream._on_raw(*samples[feed.i])
+        feed.i += 1
+
+
+class Features(unittest.TestCase):
+    def setUp(self):
+        self.f = np.arange(0, 64.5, 0.5)
+
+    def test_aperiodic_fit_recovers_the_slope_and_ignores_the_alpha_peak(self):
+        P = 10 ** 2.0 * np.maximum(self.f, 0.5) ** -1.5
+        P = P * (1 + 4 * np.exp(-((self.f - 10) ** 2) / 2))          # a strong alpha peak at 10 Hz
+        exponent, offset = ft.aperiodic(self.f, P)
+        self.assertAlmostEqual(exponent, 1.5, places=2)
+        self.assertAlmostEqual(offset, 2.0, places=2)
+        per = ft.periodic(self.f, P, exponent, offset)
+        self.assertGreater(per["alpha"], 0.2)                          # the peak stands above the line
+        self.assertAlmostEqual(per["theta"], 0.0, delta=0.05)          # nothing but the line here
+
+    def test_hjorth_of_a_pure_sine(self):
+        t = np.arange(2 * FS) / FS
+        mobility, complexity = ft.hjorth(*ft.spectrum(np.sin(2 * math.pi * 12 * t)))
+        self.assertAlmostEqual(mobility, 12, delta=0.5)                 # mobility is about the frequency
+        self.assertAlmostEqual(complexity, 1.0, delta=0.05)             # a sine is as simple as it gets
+
+    def test_slow_spectrum_skips_spectra_that_touch_a_blink(self):
+        ts = np.arange(8 * FS) / FS
+        v = np.sin(2 * math.pi * 10 * ts) * 20
+        _, _, n_all = ft.slow_spectrum(ts, v)
+        _, _, n_some = ft.slow_spectrum(ts, v, bad=[(5.0, 5.3)])
+        self.assertEqual(n_all, 13)                                    # 2 s spectra every 0.5 s over 8 s
+        self.assertLess(n_some, n_all)
+        self.assertGreater(n_some, 0)
+
+
+class ExtractRow(unittest.TestCase):
+    def test_a_blink_anywhere_in_the_2s_window_marks_the_second(self):
+        rng = random.Random(0)
+        samples = fake_eeg(rng, 20, lambda t: False, 1000.0, blinks=[1015.0])
+        s = XM20Stream(sim=True)
+        s.latest.update(poorSignal=0, attention=50, meditation=50)
+        feed.i = 0
+        feed(s, samples, 1016.5)
+        self.assertTrue(s.blink_times, "the stream's detector should have caught the blink")
+        row = fm.extract_row(s, 1016.5)                 # blink ~1.4 s ago: the old 1 s check let this through
+        self.assertEqual(row["blink"], 1)
+        self.assertEqual(row["artifact"], 1)
+        self.assertEqual(row["fv"], fm.FEATURE_VERSION)
+        feed(s, samples, 1019.9)
+        self.assertEqual(fm.extract_row(s, 1019.9)["artifact"], 0)    # 4.9 s later the window is clean
+
+    def test_since_keeps_the_slow_window_inside_the_block(self):
+        rng = random.Random(1)
+        samples = fake_eeg(rng, 20, lambda t: t >= 1010.0, 1000.0)    # relax, then focus from t = 1010
+        s = XM20Stream(sim=True)
+        s.latest.update(poorSignal=0)
+        feed.i = 0
+        feed(s, samples, 1013.0)
+        mixed = fm.extract_row(s, 1013.0)
+        inside = fm.extract_row(s, 1013.0, since=1010.0)
+        self.assertGreater(inside["engage"], mixed["engage"])          # no alpha-heavy relax seconds mixed in
+
+
+class RawReplay(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = fm.DATA_DIR
+        fm.DATA_DIR = self.tmp.name
+
+    def tearDown(self):
+        fm.DATA_DIR = self.saved
+        self.tmp.cleanup()
+
+    def record(self):
+        """A short collect-like session: rows extracted live, plus the raw EEG they came from."""
+        rng = random.Random(2)
+        starts, labels = [1010.0, 1025.0], ["relax", "focus"]
+        samples = fake_eeg(rng, 40, lambda t: t >= 1025.0, 1000.0, blinks=[1013.0, 1031.5])
+        s = XM20Stream(sim=True)
+        s.latest.update(poorSignal=0, attention=40, meditation=60)
+        feed.i = 0
+        rows = []
+        for b, (t0, lab) in enumerate(zip(starts, labels)):
+            for sec in range(1, 13):
+                feed(s, samples, t0 + sec)
+                r = fm.extract_row(s, t0 + sec, since=t0)
+                r.update(block=b, block_t0=t0, label=lab, task="", sec_in_block=sec, warmup=int(sec < 3), lapse=0)
+                rows.append(r)
+        return rows, samples
+
+    def test_replaying_the_raw_eeg_rebuilds_the_same_rows(self):
+        rows, samples = self.record()
+        path = fm.save_session("zz-unit-test", rows, raw=samples, esense=[(1000.0, 0, 40, 60)])
+        again = fm.rows_from_raw(fm._read_rows(path), fm.raw_path(path))
+        self.assertEqual(len(again), len(rows))
+        for a, b in zip(rows, again):
+            for k in fm.MODEL_FEATURES:
+                self.assertAlmostEqual(a[k], b[k], places=6)
+            self.assertEqual(a["artifact"], b["artifact"])
+            self.assertEqual(a["label"], b["label"])
+
+    def test_old_feature_sessions_are_recomputed_from_raw(self):
+        rows, samples = self.record()
+        path = fm.save_session("zz-unit-test", rows, raw=samples, esense=[(1000.0, 0, 40, 60)])
+        for r in rows:                                 # pretend the file was written by an older feature set
+            r["fv"] = 1
+            r["exponent"] = -99.0
+        fm._write_rows(path, rows, os.path.basename(path)[:-4])
+        loaded = fm.load_rows("zz-unit-test")
+        self.assertEqual(len(loaded), len(rows))
+        self.assertTrue(all(r["fv"] == fm.FEATURE_VERSION and r["exponent"] != -99.0 for r in loaded))
+
+    def test_old_sessions_without_raw_are_skipped_and_named(self):
+        rows, _ = self.record()
+        path = fm.save_session("zz-unit-test", [{**r, "fv": 1} for r in rows])
+        skipped = []
+        self.assertEqual(fm.load_rows("zz-unit-test", skipped), [])
+        self.assertEqual(skipped, [os.path.basename(path)])
 
 
 class Centring(unittest.TestCase):
@@ -74,22 +216,33 @@ class Training(unittest.TestCase):
         fm.MODEL_DIR = self.saved_dir
         self.tmp.cleanup()
 
-    def train(self, name="zz-unit-test"):
+    def train(self, name="zz-unit-test", two_sessions=True):
         rng = np.random.default_rng(2)
-        rows = fake_session(rng, "s1", 0.0) + fake_session(rng, "s2", 4.0, t0=1000)
+        rows = fake_session(rng, "s1", 0.0)
+        if two_sessions:
+            rows += fake_session(rng, "s2", 4.0, t0=1000)
         clean = fm.clean_rows(rows)
         blocks = np.array([f"{r['session']}#{int(r['block'])}" for r in clean])
-        return fm._fit_and_save(name, rows, clean, cv_groups=blocks, blocks=blocks,
-                                extra={"validation": "leave-blocks-out"})
+        sessions = np.array([r["session"] for r in clean])
+        groups, validation = (sessions, "leave-one-session-out") if two_sessions else (blocks, "leave-blocks-out")
+        return fm._fit_and_save(name, rows, clean, cv_groups=groups, blocks=blocks, extra={"validation": validation})
 
-    def test_trains_a_current_sparse_model_despite_a_session_offset(self):
+    def test_trains_a_current_usable_svm_despite_a_session_offset(self):
         meta = self.train()
         self.assertTrue(fm.is_current(meta))
-        self.assertGreater(meta["cv_accuracy"], 0.75)     # the fake data allows about 84% per second
-        weights = dict(meta["weights"])
-        self.assertLess(weights["hf"], 0)                 # less roughness pushes towards focus
-        self.assertLess(len(weights), len(fm.MODEL_FEATURES))
-        self.assertIn("weights", json.load(open(fm.meta_path("zz-unit-test"), encoding="utf-8")))
+        self.assertIn("rbf-svm", meta["model"])
+        self.assertEqual(meta["validation"], "leave-one-session-out")
+        self.assertGreater(meta["cv_accuracy"], 0.75)        # trained on one day, tested on the other
+        self.assertIsNotNone(meta["blocks_accuracy"])         # the same-day score is reported beside it
+        self.assertTrue(meta["usable"])
+        top = dict(meta["top_features"])
+        self.assertLess(top["muscle"], 0)                     # less muscle when focused, as in the fake data
+        self.assertIn("top_features", fm.load_meta("zz-unit-test"))
+
+    def test_one_session_is_validated_on_held_out_blocks(self):
+        meta = self.train(two_sessions=False)
+        self.assertIsNone(meta["blocks_accuracy"])
+        self.assertIn("leave-blocks-out", meta["validation"])
 
     def test_live_classifier_recentres_a_new_shifted_session(self):
         self.train()
@@ -102,17 +255,66 @@ class Training(unittest.TestCase):
             clf.update(r)
             p.append(clf.p_raw)
         p, lab = np.array(p[150:]), np.array([r["label"] == "focus" for r in new[150:]])
-        self.assertGreater(((p >= 0.5) == lab).mean(), 0.7)   # the fake data allows about 84%
+        self.assertTrue(np.all((p >= 0) & (p <= 1)))
+        self.assertGreater(((p >= 0.5) == lab).mean(), 0.7)
 
-    def test_old_svm_model_is_not_used(self):
+    def test_a_model_from_an_older_version_is_not_used(self):
         self.train()
-        meta = json.load(open(fm.meta_path("zz-unit-test"), encoding="utf-8"))
-        del meta["model"]                                 # what an SVM-era model file looks like
+        meta = fm.load_meta("zz-unit-test")
+        meta["model"] = "l1-logistic, session z-scored"           # what the 2026-11-11 morning model said
         with open(fm.meta_path("zz-unit-test"), "w", encoding="utf-8") as fh:
             json.dump(meta, fh)
         clf = fm.FocusClassifier("zz-unit-test")
-        self.assertNotEqual(clf.source, "model")
-        self.assertIn("old SVM", clf.reason)
+        self.assertEqual(clf.source, "attention")                 # no shared model in the temporary folder
+        self.assertIn("older version", clf.reason)
+
+
+class LiveLevels(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved_dir = fm.MODEL_DIR
+        fm.MODEL_DIR = self.tmp.name
+        self.clf = fm.FocusClassifier("zz-nobody")                   # no model: the band's attention score
+        self.clf.ema = 1.0                                           # no smoothing, so the test drives p directly
+        self.t = 0
+
+    def tearDown(self):
+        fm.MODEL_DIR = self.saved_dir
+        self.tmp.cleanup()
+
+    def step(self, attention, artifact=0, n=1):
+        for _ in range(n):
+            self.t += 1
+            self.clf.update({"t": self.t, "attention": attention, "artifact": artifact})
+
+    def test_no_model_falls_back_to_the_attention_score(self):
+        self.assertEqual(self.clf.source, "attention")
+        self.step(70)
+        self.assertAlmostEqual(self.clf.p, 0.70)
+
+    def test_quick_to_rise_slow_to_fall(self):
+        self.step(65, n=5)
+        self.assertEqual(self.clf.level, "focused")
+        self.step(20, n=fm.LEVEL_DWELL_DOWN - 1)                       # a short dip is not called distraction
+        self.assertEqual(self.clf.level, "focused")
+        self.step(20, n=1)
+        self.assertEqual(self.clf.level, "much distracted")
+        self.step(65, n=fm.LEVEL_DWELL_UP)                             # coming back is shown quickly
+        self.assertEqual(self.clf.level, "focused")
+
+    def test_leniency_lowers_the_thresholds(self):
+        self.assertEqual([thr for _, thr in fm.LEVELS], [0.0, 0.25, 0.50, 0.75])
+        self.step(53, n=3)                                             # under the old 0.55 line, over the new one
+        self.assertEqual(self.clf.level, "focused")
+
+    def test_a_noisy_minute_gives_no_level(self):
+        self.step(65, n=5)
+        self.step(65, artifact=1, n=60)                                # a minute of artifacts
+        self.assertTrue(self.clf.noisy)
+        self.assertEqual(self.clf.level, "unknown")
+        self.step(65, n=fm.CLEAN_MIN)                                  # clean seconds return
+        self.assertFalse(self.clf.noisy)
+        self.assertEqual(self.clf.level, "focused")
 
 
 if __name__ == "__main__":

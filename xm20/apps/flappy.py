@@ -20,7 +20,7 @@ import time
 import pygame
 
 from xm20.stream import XM20Stream
-from xm20.profile import load_profile
+from xm20.profile import current_user
 
 SIM = "--sim" in sys.argv
 W, H = 480, 700
@@ -177,10 +177,10 @@ def main():
     fonts = (pygame.font.SysFont("arial", 56, bold=True),
              pygame.font.SysFont("arial", 26, bold=True),
              pygame.font.SysFont("arial", 16))
-    prof = load_profile()
-    sens = prof.get("clench", {}).get("sensitivity", SENSITIVITY) if prof else SENSITIVITY
-    stream = XM20Stream(sim=SIM, sensitivity=sens).start()
-    stream.user = prof["name"] if prof else "no profile"
+    stream = XM20Stream(sim=SIM, sensitivity=SENSITIVITY)
+    stream.sim_clench_every = (4.0, 9.0)        # --sim: a fake clench (a flap) every few seconds
+    stream.start()
+    stream.user = current_user() or "no user"
     g = Game(stream)
     scroll = 0.0
     running = True

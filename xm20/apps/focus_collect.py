@@ -1,13 +1,16 @@
 """
 xm20.py collect - collect labelled FOCUS / RELAX data and (re)train the user's focus model.
 
-  python xm20.py collect                       # current user (set by the baseline app)
+This is the only calibration step: type your name, run the blocks, and the model is trained at the end. The name
+becomes the current user, so the other apps pre-fill it.
+
+  python xm20.py collect                       # asks for a name (pre-filled with the current user)
   python xm20.py collect --blocks 6 --block-s 30
   python xm20.py collect --task letters        # only one focus task: letters, typing or subtract
   python xm20.py collect --sim --auto simtest --block-s 8    # headless test
 
 Protocol: contact check, then alternating RELAX / FOCUS blocks. The start screen picks 2 to 8 blocks in total
-(default 4, 30 s each, about 2.5 min); --blocks N pre-selects it.
+(default 8, 30 s each, about 5 min); --blocks N pre-selects it.
 
 Every session adds to the same user's earlier ones: the start screen shows what that name already has, and
 training always uses ALL of their sessions, so short top-up sessions (even 2 blocks) keep improving one model.
@@ -31,9 +34,11 @@ The first session needs at least 4 blocks (2 focus + 2 relax) before a model can
 Which condition comes first, and which focus task comes first, alternate from session to session.
 
 One feature row per second (the same extract_row the live apps use) goes to
-data/focus/<user>/<timestamp>.csv with its label. The first 3 s of each block, any second
-with a clench, blink, big movement or poor contact, and any typing second spent in a pause
-(the "lapse" column) are flagged so training skips them.
+data/focus/<user>/<timestamp>.csv with its label, and the session's raw EEG and band readings to
+<timestamp>.raw.npz next to it, so the features can be recomputed when they change. A row's slow
+(8 s) features never reach back past the start of its block. The first 3 s of each block, any
+second whose 2 s window holds a clench, blink, big movement or poor contact, and any typing second
+spent in a pause (the "lapse" column) are flagged so training skips them.
 At the end the model is retrained on ALL of this user's sessions and the report is shown.
 """
 import math
@@ -48,11 +53,10 @@ import tkinter.font as tkfont
 from tkinter import ttk
 from datetime import datetime
 
-from xm20.stream import XM20Stream
-from xm20.profile import current_user, list_profiles, load_profile
+from xm20.stream import XM20Stream, FS
+from xm20.profile import current_user, set_current, is_shared
 from xm20.focus_model import (extract_row, save_session, list_sessions, append_session_index, train, format_report,
-                              load_rows, clean_rows, load_meta, slug, rebuild_shared)
-from xm20.profile import is_shared
+                              load_rows, clean_rows, load_meta, slug, rebuild_shared, known_users, FEATURE_VERSION)
 from xm20.ui import BG, FG, DIM, PANEL, GREEN, ORANGE, RED, BLUE, FONT, beep, connection_status
 
 
@@ -68,7 +72,7 @@ def arg(flag, default=None, cast=str):
 SIM = "--sim" in sys.argv
 AUTO = arg("--auto")
 MIN_BLOCKS, MAX_BLOCKS = 2, 8
-BLOCKS = min(MAX_BLOCKS, max(MIN_BLOCKS, arg("--blocks", 4, int)))   # in total, alternating; the start screen can change it
+BLOCKS = min(MAX_BLOCKS, max(MIN_BLOCKS, arg("--blocks", 8, int)))   # in total, alternating; the start screen can change it
 TRAIN_MIN_BLOCKS = 4                      # the trainer needs 2 focus + 2 relax clean blocks across all sessions
 BLOCK_S = arg("--block-s", 30.0, float)
 TASK = arg("--task", "mixed")             # "mixed" (letters and typing take turns), "letters", "typing" or "subtract"
@@ -95,6 +99,7 @@ PAUSE_MIN_S = 2.0          # a stop this long is a pause (the usual cut-off in k
 PAUSE_X = 3.0              # ... or 3x this block's own median key gap, if longer, so slow typists are not flagged
 MIN_TYPING_ACC = 80        # a typing block below this accuracy (%) is off task as a whole
 ROW_WINDOW_S = 2.0         # each feature row describes the 2 s of EEG before its time (extract_row)
+RAW_LEAD_S = 30            # raw EEG kept from this long before the session, so a replay's blink detector is settled
 
 
 def schedule(n_blocks, previous, task=TASK):
@@ -162,7 +167,11 @@ class CollectApp(tk.Tk):
         self.geometry("880x660")
         self.configure(bg=BG)
         self.resizable(False, False)
-        self.stream = XM20Stream(sim=SIM).start()
+        self.stream = XM20Stream(sim=SIM)
+        self.raw_cap = self.es_cap = None         # this session's raw EEG and band readings, while it runs
+        self.stream.on_raw_cb = self.on_raw
+        self.stream.on_esense_cb = self.on_esense
+        self.stream.start()
 
         self.status = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 11))
         self.status.pack(pady=(14, 0))
@@ -213,10 +222,11 @@ class CollectApp(tk.Tk):
                                   anchor="w", wraplength=720)
         self.user_info.grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 0))
         hint = []
-        if list_profiles():
-            hint.append("baseline profiles: " + ", ".join(list_profiles()))
+        users = [u for u in known_users() if not is_shared(u)]
+        if users:
+            hint.append("known: " + ", ".join(users))
         if not current_user():
-            hint.append("tip: run the baseline app first so every program knows this user")
+            hint.append("first time? type your name: this session is your calibration, the other apps then know you")
         tk.Label(self.name_frame, text="\n".join(hint), bg=BG, fg=DIM, font=(FONT, 10), justify="left").grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.n_blocks = BLOCKS
         self._prev_cache = {}
@@ -250,6 +260,30 @@ class CollectApp(tk.Tk):
         if AUTO:
             self.name_var.set(AUTO)
             self.after(500, self.start)
+
+    # ------------------------------------------------------------ raw recording (runs on the Bluetooth thread)
+    def on_raw(self, t, v):
+        cap = self.raw_cap
+        if cap is not None:
+            cap.append((t, v))
+
+    def on_esense(self, t, es):
+        cap = self.es_cap
+        if cap is not None:
+            la = self.stream.latest
+            cap.append((t, la.get("poorSignal", 200), la.get("attention", 0), la.get("meditation", 0)))
+
+    def start_recording(self):
+        """Keep this session's raw EEG from RAW_LEAD_S before now, and every band reading from now on."""
+        now = time.time()
+        la = self.stream.latest
+        self.es_cap = [(now, la.get("poorSignal", 200), la.get("attention", 0), la.get("meditation", 0))]
+        self.raw_cap = [s for s in list(self.stream.raw) if s[0] >= now - RAW_LEAD_S]
+
+    def stop_recording(self):
+        raw, es = self.raw_cap or [], self.es_cap or []
+        self.raw_cap = self.es_cap = None
+        return raw, es
 
     # ------------------------------------------------------------ drawing helpers
     def draw_dot(self, r=12, text="", colour=BLUE):
@@ -385,6 +419,8 @@ class CollectApp(tk.Tk):
                             fg=ORANGE)
             return
         self.user = name
+        set_current(name)                         # the other apps pre-fill this name from now on
+        self.start_recording()
         previous = len(list_sessions(name))
         self.meta_before = load_meta(name)
         self.blocks, self.tasks = schedule(self.n_blocks, previous)
@@ -555,9 +591,9 @@ class CollectApp(tk.Tk):
                 self.count.config(text=f"{int(max(left, 0)) + (1 if left > 0 else 0)}")
             if now - self.last_sample_t >= 1.0 and connected:
                 self.last_sample_t = now
-                row = extract_row(s, now)
+                row = extract_row(s, now, since=self.phase_t0)     # slow features stay inside this block
                 if row:
-                    row.update(block=self.block_i, label=label, task=task or "", sec_in_block=int(el),
+                    row.update(block=self.block_i, block_t0=self.phase_t0, label=label, task=task or "", sec_in_block=int(el),
                                warmup=int(el < DISCARD_S), lapse=0,      # typing pauses are set at the block's end
                                keys=sum(1 for k in self.key_times if k > now - 1) if task == "typing" else "")
                     self.rows.append(row)
@@ -590,19 +626,19 @@ class CollectApp(tk.Tk):
         self.bar.pack_forget()
         self.blocks_lbl.config(text="")
         self.draw_dot(colour=PANEL)
+        raw, es = self.stop_recording()
         if not self.rows:
             self.instr.config(text="No data recorded")
             self.sub.config(text="The band was not connected during the blocks. Nothing saved.", fg=ORANGE)
             self.btn.config(text="Close", command=self.close)
             self.btn.pack(pady=10)
             return
-        path = save_session(self.user, self.rows)
+        path = save_session(self.user, self.rows, raw=raw, esense=es)
         n = len(self.rows)
         clean = [r for r in self.rows if not r["artifact"] and not r["warmup"] and not r["lapse"]]
         lapsed = sum(1 for r in self.rows if r["lapse"] and not r["artifact"] and not r["warmup"])
         nf = sum(1 for r in clean if r["label"] == "focus")
         nr = sum(1 for r in clean if r["label"] == "relax")
-        prof = load_profile(self.user)
         checks = []
         if self.answers:
             hits = sum(1 for truth, given in self.answers if given is not None and abs(given - truth) <= 1)
@@ -625,7 +661,7 @@ class CollectApp(tk.Tk):
             "typing_pauses": ";".join(str(len(st["pauses"])) for st in typed),
             "typing_paused_s": ";".join(f"{st['paused_s']:.1f}" for st in typed),
             "lapse_rows": lapsed,
-            "sim": int(SIM), "baseline_profile": (prof or {}).get("created", ""),
+            "sim": int(SIM), "features": FEATURE_VERSION, "raw_s": round(len(raw) / FS),
         })
         self.instr.config(text=f"Session saved, {self.user}")
         self.sub.config(text=f"{n} rows, {len(clean)} clean ({nf} focus / {nr} relax).{task_line}\nTraining the model on all your sessions...", fg=DIM)
@@ -641,7 +677,7 @@ class CollectApp(tk.Tk):
         except Exception as e:  # noqa: BLE001
             result = ("err", f"{type(e).__name__}: {e}")
         try:                                       # then the shared "user", which pools everyone's sessions
-            _, meta, err = rebuild_shared()
+            meta, err = rebuild_shared()
             if meta:
                 self.shared_line = (f"Shared 'user' model rebuilt: {len(meta['people'])} "
                                     f"{'person' if len(meta['people']) == 1 else 'people'}, "

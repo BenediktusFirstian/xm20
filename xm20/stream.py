@@ -99,6 +99,7 @@ class XM20Stream:
     def __init__(self, sim: bool = False, address: str = ADDRESS, sensitivity: float = 1.0):
         self.sim = sim
         self.sim_state = "relax"    # simulation only: "relax" or "focus" changes the fake signal
+        self.sim_clench_every = (10.0, 20.0)   # simulation only: seconds between fake clenches (Flappy wants more)
         self.address = address
         self.sensitivity = sensitivity
         self.raw = collections.deque(maxlen=FS * 60)
@@ -116,6 +117,7 @@ class XM20Stream:
         self.clench_count = 0
         self.blink_count = 0
         self.blink_times = collections.deque(maxlen=200)
+        self.clench_times = collections.deque(maxlen=200)   # every chunk that counted as clench (the focus features skip them)
         self._chunk = []
         self._hf_base = collections.deque(maxlen=80)   # ~10 s of quiet chunks
         self._lf_base = collections.deque(maxlen=80)
@@ -199,6 +201,8 @@ class XM20Stream:
         self.clench_level = min(hf_ratio, 1.5)
         self.blink_level = min(lf_ratio, 1.5)
         if hf_ratio >= 1.0:
+            if not self.clench_times or t - self.clench_times[-1] > 0.1:
+                self.clench_times.append(t)
             if t - self.last_clench > 0.4:
                 self.last_clench = t
                 self.clench_count += 1
@@ -276,7 +280,7 @@ class XM20Stream:
                 await asyncio.sleep(3)
 
     def _run_sim(self):
-        """Synthetic EEG with alpha/beta content, a blink every ~4 s, a clench every ~7 s."""
+        """Synthetic EEG with alpha/beta content, a blink every ~5.5 s, a clench every sim_clench_every s."""
         self.status = "sim"
         self.device_info = {"manufacturer": "simulation", "model": "fake XMind20", "hardware": "-", "firmware": "-"}
         self.connected_at = time.time()
@@ -298,11 +302,11 @@ class XM20Stream:
                 if next_blink <= x < next_blink + 0.3:
                     v += 450 * math.sin(math.pi * (x - next_blink) / 0.3)
                 elif x >= next_blink + 0.3:
-                    next_blink = x + random.uniform(2.5, 6)
+                    next_blink = x + random.uniform(3, 8)
                 if next_clench <= x < next_clench + 0.5:
                     v += random.gauss(0, 350)
                 elif x >= next_clench + 0.5:
-                    next_clench = x + random.uniform(4, 9)
+                    next_clench = x + random.uniform(*self.sim_clench_every)
                 self._on_raw(ts, int(v))
                 n += 1
             if now - last_es >= 1.0:

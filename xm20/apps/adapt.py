@@ -2,7 +2,7 @@
 xm20.py adapt - Adaptive Focus Environment: gently adapts the room to a SUSTAINED change in focus.
 
   python xm20.py adapt                          # current user, real band
-  python xm20.py adapt --user Ben               # pick the person (their focus model, else their baseline)
+  python xm20.py adapt --user Ben               # pick the person (their focus model, else the shared one)
   python xm20.py adapt --sim                    # fake band; the fake brain switches focus / relax every 8 min
   python xm20.py adapt --simulate-score         # run the scripted scenarios through the state machine, instantly
   python xm20.py adapt --simulate-score spec    # one scenario: dip, spec, flicker, flicker-exit, bad-signal,
@@ -15,10 +15,10 @@ xm20.py adapt - Adaptive Focus Environment: gently adapts the room to a SUSTAINE
 
 Where the focus number comes from
   The same per-second estimate the focus app and the drone use, from the person's own data
-  (xm20.focus_model.FocusClassifier): their focus model from `xm20.py collect` when it is usable, otherwise their
-  eyes-open baseline from `xm20.py baseline`, otherwise the band's attention score. Each second the last 2 s of
-  EEG become one feature row (extract_row); seconds with a clench, blink, big movement, poor contact or a flat
-  line are INVALID and never move the estimate. The focus model z-scores features against a running average of
+  (xm20.focus_model.FocusClassifier): their focus model from `xm20.py collect` when it is usable, otherwise the
+  shared 'user' model, otherwise the band's attention score. Each second the last seconds of EEG become one
+  feature row (extract_row); seconds with a clench, blink, big movement, poor contact or a flat line are INVALID
+  and never move the estimate, and so is every second of a minute with fewer than 20 clean seconds. The focus model z-scores features against a running average of
   this session's valid seconds; that average is frozen while the room is in a changed environment.
 
 What it reacts to (all numbers in CONFIG below)
@@ -522,7 +522,7 @@ class LiveSession:
         print(f"Adaptive focus environment  -  {self.user}" + ("  (simulated band)" if args.sim else ""))
         print(f"  {info.replace(' · ', ' | ')}")
         if not own:
-            print("  !! No baseline or focus model for this name: the band's attention score is a weak stand-in.")
+            print("  !! No focus model for this name: the band's attention score is a weak stand-in.")
         sound = None if args.dry_run or args.no_sound else open_sound(cfg)
         screen = None if args.dry_run or args.no_screen else open_screen(cfg)
         self.env = env = Environment(cfg, sound, screen)
@@ -577,7 +577,8 @@ class LiveSession:
             self.stream.sim_state = "focus" if int((now - self.t0) // self.args.sim_period) % 2 == 0 else "relax"
         _, _, connected, _ = connection_status(self.stream)
         row = extract_row(self.stream, now) if connected else None
-        valid = bool(row) and not row["artifact"] and row["lf"] >= cfg["flat_signal"]
+        noisy = self.clf.track(row) if row else False         # under 20 clean seconds in the last minute
+        valid = bool(row) and not row["artifact"] and row["lf"] >= cfg["flat_signal"] and not noisy
         if valid:
             # the session re-centring learns from clean seconds, but not while the room is changed: it would
             # slowly learn away the very lapse the change is answering
@@ -847,7 +848,7 @@ def demo(cfg, fade_s, args):
 # ------------------------------------------------------------------------------------------------ CLI
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="xm20.py adapt", description="Adaptive focus environment")
-    ap.add_argument("--user", help="whose focus model / baseline to use (default: last user)")
+    ap.add_argument("--user", help="whose focus model to use (default: last user)")
     ap.add_argument("--sim", action="store_true", help="fake band instead of the real one")
     ap.add_argument("--sim-period", type=float, default=480, help="with --sim: seconds per focus / relax phase")
     ap.add_argument("--dry-run", action="store_true", help="touch nothing: log the intended changes only")

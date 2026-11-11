@@ -7,14 +7,15 @@ xm20.py focus - live focus level for one person, drawn as a rising graph.
   python xm20.py focus --report         # print today's log summary for the last user (no window)
   python xm20.py focus --report 2026-11-09 --user alice
 
-The name picks that person's data: their trained focus model if it is usable, otherwise their
-eyes-open baseline, otherwise the band's own attention score. The name screen shows which.
+The name picks that person's data: their trained focus model if it is usable, otherwise the shared
+'user' model, otherwise the band's own attention score. The name screen shows which.
 
-Levels, from the smoothed focus probability:
-  DEEP FOCUS  >= 80%      FOCUSED  55-80%      DISTRACTED  30-55%      MUCH DISTRACTED  < 30%
-A level must hold for 2 s before it is shown, and crossing a threshold needs a small extra margin,
-so the display does not flicker. Seconds with a clench, blink, big movement or poor contact are
-shown as artifact and hold the previous estimate.
+Levels, from the smoothed focus probability (focus_model.LEVELS, set leniently):
+  DEEP FOCUS  >= 75%      FOCUSED  50-75%      DISTRACTED  25-50%      MUCH DISTRACTED  < 25%
+A higher level is shown after 2 s, a lower one only after 6 s, and crossing a threshold needs a small
+extra margin, so the display does not flicker and a short dip is not called distraction. Seconds with
+a clench, blink, big movement or poor contact are shown as artifact and hold the previous estimate;
+with fewer than 20 clean seconds in the last minute the level reads "too noisy" instead of a guess.
 
 The window plots focus over time: the line climbs as focus goes up, coloured by zone.
 Keys: 1-4 time range (2 min / 5 min / 15 min / 1 hour), R toggles the raw (unsmoothed) line, Esc quits.
@@ -94,7 +95,7 @@ class FocusApp(tk.Tk):
         f = self.name_frame = tk.Frame(self, bg=BG)
         f.place(relx=0.5, rely=0.42, anchor="center")
         tk.Label(f, text="Focus", bg=BG, fg=FG, font=(FONT, 28, "bold")).pack(anchor="w")
-        tk.Label(f, text="Who is using the band? Your name picks your own baseline and focus model.\n"
+        tk.Label(f, text="Who is using the band? Your name picks your own focus model.\n"
                          "Leave it empty (or pick 'user') to use the shared data from everyone.",
                  bg=BG, fg=DIM, font=(FONT, 12), justify="left").pack(anchor="w", pady=(2, 16))
         row = tk.Frame(f, bg=BG)
@@ -347,6 +348,10 @@ class FocusApp(tk.Tk):
         if art:
             self.level_lbl.config(text="Movement", fg=LEVEL_COLORS["artifact"])
             self.sub_lbl.config(text="clench, blink or poor contact - holding the last estimate", fg=DIM)
+        elif level == "unknown" and self.clf.noisy:
+            self.level_lbl.config(text="Too noisy", fg=DIM)
+            self.sub_lbl.config(text=f"only {self.clf.clean_per_min()} clean seconds in the last minute: "
+                                     "check the band's contact, keep face and jaw still", fg=DIM)
         elif level == "unknown":
             self.level_lbl.config(text="Settling...", fg=DIM)
             self.sub_lbl.config(text="collecting the first few seconds", fg=DIM)

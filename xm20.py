@@ -1,8 +1,7 @@
 """
 xm20.py - entry point for the XM20 EEG headband toolkit.  Run from the repository root.
 
-  python xm20.py baseline             per-user baseline (run first for each person, ~1 min)
-  python xm20.py collect              collect FOCUS / RELAX data and train the user's focus model (~2.5 min)
+  python xm20.py collect              calibration: FOCUS / RELAX blocks, then the user's focus model is trained (~5 min)
   python xm20.py focus                live focus level: deep focus / focused / distracted / much distracted
   python xm20.py focus --report       print today's focus log summary
   python xm20.py viewer               live EEG, brainwave bands and predicted state
@@ -12,7 +11,7 @@ xm20.py - entry point for the XM20 EEG headband toolkit.  Run from the repositor
   python xm20.py scan [ADDRESS]       Bluetooth LE scan, or dump one device's services and raw bytes
   python xm20.py train [user]         retrain the focus model from saved sessions and print the report
   python xm20.py report [user]        print the saved model's report
-  python xm20.py models               list users, their baseline / focus model, and which one the apps use
+  python xm20.py models               list users, their focus model, and which source the apps use
 
 Every app accepts --sim (fake data, no band needed). Only one app can hold the band at a time.
 """
@@ -24,7 +23,6 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # command -> (module, function, fixed leading arguments or None)
 COMMANDS = {
-    "baseline": ("xm20.apps.baseline", "main", None),
     "collect": ("xm20.apps.focus_collect", "main", None),
     "focus": ("xm20.apps.focus", "main", None),
     "viewer": ("xm20.apps.viewer", "main", None),

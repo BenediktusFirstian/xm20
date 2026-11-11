@@ -8,7 +8,7 @@ xm20.py drone - watch your focus as a drone's height.  More focus = higher.
 What you see
   A viewer, not a game: the drone flies on by itself and its height follows the person's smoothed focus
   probability (the same number the focus app shows), from their own data: their focus model if it is usable,
-  otherwise the shared 'user' model, their baseline, the shared baseline, or the band's attention score.
+  otherwise the shared 'user' model, or the band's attention score.
   The name screen shows which. The coloured trail behind the drone is the last minute of focus, with a mark
   every 15 s. The left scale names the four focus levels; the top bar shows the current level, how long it has
   held, and the share of time in each level since the session started.
@@ -401,7 +401,7 @@ def draw_overlay(screen, art, g):
         cursor = "_" if int(time.time() * 2) % 2 else " "
         lines = [
             ("WHOSE FOCUS?", art.f_big, WHITE),
-            ("A name picks that person's own baseline and focus model.", art.f_txt, DIM),
+            ("A name picks that person's own focus model.", art.f_txt, DIM),
             ("", art.f_small, WHITE),
             (g.name_buf + cursor, art.f_big, GOLD),
             ("", art.f_small, WHITE),

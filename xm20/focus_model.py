@@ -1,31 +1,42 @@
 """
 xm20/focus_model.py - focused / unfocused classifier shared by the XM20 programs.
 
-Training data : data/focus/<user>/<session>.csv      (written by xm20.py collect)
+Training data : data/focus/<user>/<session>.csv       one labelled feature row per second (xm20.py collect)
+                data/focus/<user>/<session>.raw.npz   that session's raw EEG and band readings
 Model         : models/<user>_focus.joblib + models/<user>_focus.json
 Live use      : clf = FocusClassifier(user)
                 clf.update(extract_row(stream))      once per second
-                clf.p (0..1 smoothed), clf.score (0..100), clf.state ("focused"/"unfocused"/"unknown")
-                clf.source: "model" (usable model) > "baseline" (the user's eyes-open profile) > "attention"
+                clf.p (0..1 smoothed), clf.score (0..100), clf.level (see LEVELS), clf.state ("focused" /
+                "unfocused" / "unknown"), clf.noisy (too few clean seconds to say anything)
+                clf.source: "model" (your usable model) > "user_model" (the shared one) > "attention" (the band's own)
 
     python xm20.py train  [user]     # (re)train from all of the user's sessions, print report
     python xm20.py report [user]     # print the saved model's report
-    python xm20.py models              # users with data and models
+    python xm20.py models            # users with data and models
 
-Design
-  * one feature row per second from a 2 s window; extract_row() is the ONLY feature code,
-    used identically for training and live, so there is no train/serve skew
-  * every feature is z-scored against the session it comes from (see "session re-centring" below), because the
-    same person's features shift from one session to the next and the model would read that shift as focus
-  * L1 logistic regression, class-balanced, fixed C (no grid search to overfit). It gives probabilities directly,
-    and the L1 penalty switches off features that do not help. It replaced an RBF-SVM on 2026-11-11: on Ben's two
-    sessions, with the re-centring, it scores 78% on held-out blocks and 78% on a session it was not trained on
-    (re-centred live-style, second by second), where the SVM scored 72% and 64%. The SVM version is kept,
-    unused, in xm20/svm.py for reading
-  * validated leave-blocks-out (GroupKFold over session+block), never random windows,
-    because neighbouring windows overlap and a random split would flatter the score
-  * live output smoothed (EMA) with hysteresis and dwell so the state does not flicker
-  * the band's own attention score is also evaluated alone, as the bar the model has to beat
+Design (reworked 2026-11-11, after reports/Forehead EEG focus literature.md)
+  * 9 features a second (MODEL_FEATURES), all from 3-25 Hz except an explicit muscle term, because at the
+    forehead the signal below 3 Hz is mostly the eyes and above 20-25 Hz mostly forehead and jaw muscle:
+      exponent, offset          1/f slope and level of the spectrum (8 s window)
+      theta, alpha, beta        rhythm above that 1/f line in each band (8 s window)
+      engage                    beta / (alpha + theta), the NASA engagement index (8 s window)
+      mobility, complexity      Hjorth parameters of the 3-25 Hz signal (2 s window)
+      muscle                    roughness of the raw signal: forehead / jaw tension (2 s window)
+    The band's own attention / meditation numbers and its 8 band powers are no longer model inputs: they are
+    NeuroSky's unpublished transforms of the same signal, and leaving them out cost nothing on Ben's data.
+  * extract_row() is the ONLY feature code: live apps, collect and training all call it
+  * each collect session keeps its raw EEG, so when FEATURE_VERSION changes, training recomputes every row from
+    the raw signal (rows_from_raw) instead of needing the data collected again
+  * every feature is z-scored against its own session (session re-centring, below)
+  * RBF-SVM with fixed C=1 and gamma="scale" (no grid search, which used to score itself), class-balanced.
+    Probabilities by sigmoid calibration on block-grouped folds, so neighbouring seconds of one block are never
+    on both sides of the calibration. Back from L1 logistic regression on 2026-11-11 at the user's choice:
+    with the re-centring every model scored 76-79% on a new session, so the algorithm matters little
+  * validated leave-blocks-out (GroupKFold over session+block); once there are 2+ sessions the headline is
+    leave-one-session-out, the question that matters ("does it work tomorrow?"), and it alone decides `usable`
+  * live output: EMA, then levels with hysteresis and a LENIENT dwell: quick to go up a level, slow to go down,
+    because a false "distracted" is the most annoying mistake this kind of system makes (Fairclough 2009)
+  * a minute with fewer than CLEAN_MIN clean seconds makes the level "unknown" rather than a guess
 """
 import collections
 import csv
@@ -39,18 +50,27 @@ from datetime import datetime
 
 import numpy as np
 
-from .stream import FS, BANDS
-from .features import features
-from .profile import current_user, load_profile, list_profiles, profile_path, SHARED, is_shared, slug as _profile_slug
+from .stream import FS, XM20Stream
+from .features import (FAST_S, SLOW_S, P2P_MAX, spectrum, hjorth, muscle, p2p_max, slow_spectrum, aperiodic,
+                       periodic, engage)
+from .profile import current_user, SHARED, is_shared, slug as _profile_slug
 from .paths import FOCUS_DATA_DIR as DATA_DIR, MODEL_DIR
 
 SESSIONS_INDEX = os.path.join(DATA_DIR, "sessions.csv")
 LABELS = ("relax", "focus")                       # class 0, class 1
-# live levels from the smoothed focus probability: a level must hold for LEVEL_DWELL seconds before it is
-# shown, and crossing a threshold needs an extra LEVEL_HYST margin, so the display does not flicker
-LEVELS = [("much distracted", 0.00), ("distracted", 0.30), ("focused", 0.55), ("deep focus", 0.80)]
-LEVEL_DWELL = 2
+
+# ---------------------------------------------------------------- live levels
+# Levels from the smoothed focus probability. LENIENCY lowers every threshold, so a borderline second counts as
+# the better level. A higher level is shown once it has held LEVEL_DWELL_UP seconds, a lower one only after
+# LEVEL_DWELL_DOWN: a short dip is not called "distracted". Crossing a threshold needs an extra LEVEL_HYST.
+LENIENCY = 0.05
+BASE_LEVELS = [("much distracted", 0.00), ("distracted", 0.30), ("focused", 0.55), ("deep focus", 0.80)]
+LEVELS = [(name, max(0.0, thr - LENIENCY) if thr else 0.0) for name, thr in BASE_LEVELS]
+LEVEL_DWELL_UP = 2
+LEVEL_DWELL_DOWN = 6
 LEVEL_HYST = 0.04
+CLEAN_WINDOW_S = 60
+CLEAN_MIN = 20          # fewer clean seconds than this in the last minute: level "unknown", too noisy to judge
 
 
 def level_index(p):
@@ -59,45 +79,63 @@ def level_index(p):
         if p >= thr:
             idx = i
     return idx
-MODEL_FEATURES = ["Delta", "Theta", "Alpha", "Beta", "Gamma",
-                  "relax", "engage", "drowsy", "tension", "tbr", "entropy", "hf", "lf",
-                  "attention", "meditation"] + [f"dev_{b}" for b in BANDS]
-# lapse: a typing second spent in a pause (set by collect); keys: key presses in that second, typing blocks only
-ROW_FIELDS = ["t", "session", "block", "label", "task", "sec_in_block", "warmup", "artifact", "lapse", "keys",
-              "signal", "p2p", "clench", "blink"] + MODEL_FEATURES
-
-
-def slug(name):
-    return _profile_slug(name)          # same rule as the baseline profiles, so both stay linked per person
 
 
 # ---------------------------------------------------------------- features (training == live)
-def extract_row(stream, now=None):
-    """One feature row from the last 2 s of the stream, or None if not enough data yet."""
-    if len(stream.raw) < 2 * FS:
+FEATURE_VERSION = 2
+MODEL_FEATURES = ["exponent", "offset", "theta", "alpha", "beta", "engage", "mobility", "complexity", "muscle"]
+# lapse: a typing second spent in a pause (set by collect); keys: key presses in that second, typing blocks only.
+# block_t0: when the row's block started (the slow window does not reach back past it). fv: FEATURE_VERSION.
+ROW_FIELDS = (["t", "session", "block", "block_t0", "label", "task", "sec_in_block", "warmup", "artifact", "lapse",
+               "keys", "signal", "p2p", "lf", "clench", "blink", "blink_rate", "slow_clean", "attention",
+               "meditation", "fv"] + MODEL_FEATURES)
+LABEL_FIELDS = ("session", "block", "block_t0", "label", "task", "sec_in_block", "warmup", "lapse", "keys")
+BLINK_SPAN = 0.3        # a blink spoils about this much signal on each side of its detection
+CLENCH_SPAN = 0.25
+FAST_N, SLOW_N = int(FAST_S * FS), int(SLOW_S * FS)
+
+
+def slug(name):
+    return _profile_slug(name)          # the one naming rule for focus data, models and logs
+
+
+def extract_row(stream, now=None, since=None):
+    """One feature row from the stream's last seconds, or None until there are 2 s of signal.
+    since: when the current collect block started; the slow window then stops there, so a block's first seconds
+    are not mixed with the block before (live apps leave it None and always get the full 8 s)."""
+    samples = list(stream.raw)
+    if len(samples) < FAST_N:
         return None
     now = now or time.time()
-    raw = np.array([v for _, v in list(stream.raw)[-2 * FS:]], dtype=float)
-    m, f, X = features(raw, stream.latest)
-    sel = (f >= 1) & (f < 45)
-    P = X[sel] / (X[sel].sum() + 1e-9)
-    entropy = float(-(P * np.log(P + 1e-12)).sum() / math.log(len(P)))
-    last = raw[-FS:]
-    row = {k: float(m[k]) for k in ("Delta", "Theta", "Alpha", "Beta", "Gamma",
-                                    "relax", "engage", "drowsy", "tension", "p2p")}
-    row["attention"] = float(m["attention"])
-    row["meditation"] = float(m["meditation"])
-    row["signal"] = int(m["signal"])
-    row["tbr"] = row["Theta"] / (row["Beta"] + 1e-6)          # theta/beta ratio
-    row["entropy"] = entropy                                   # spectral flatness 0..1
-    row["hf"] = float(np.sqrt(np.mean(np.diff(last) ** 2)))    # roughness = muscle energy
-    row["lf"] = float(last.std())                              # amplitude
-    for b in BANDS:
-        row[f"dev_{b}"] = math.log10(stream.latest.get(b, 0) + 1)
-    row["clench"] = int(stream.seconds_since_clench() < 1.5)
-    row["blink"] = int(now - stream.last_blink < 1.0)
-    row["artifact"] = int(row["p2p"] > 600 or row["clench"] or row["blink"] or row["signal"] >= 25)
-    row["t"] = now
+    tail = samples[-SLOW_N:]
+    if since is not None:
+        inside = [s for s in tail if s[0] >= since]
+        tail = inside if len(inside) >= FAST_N else tail[-FAST_N:]
+    ts = np.array([t for t, _ in tail], dtype=float)
+    v = np.array([x for _, x in tail], dtype=float)
+    fast = v[-FAST_N:]
+
+    blinks = [b for b in stream.blink_times if now - SLOW_S - 1 < b <= now]
+    clenches = [c for c in stream.clench_times if now - SLOW_S - 1 < c <= now]
+    bad = [(b - BLINK_SPAN, b + BLINK_SPAN) for b in blinks] + [(c - 0.15, c + 0.1) for c in clenches]
+    fs, P, n_clean = slow_spectrum(ts, v, bad)
+    exponent, offset = aperiodic(fs, P)
+    mobility, complexity = hjorth(*spectrum(fast))
+    latest = stream.latest
+    row = {"t": now, "exponent": exponent, "offset": offset, **periodic(fs, P, exponent, offset),
+           "engage": engage(fs, P), "mobility": mobility, "complexity": complexity, "muscle": muscle(fast)}
+    # artifact flags cover the whole 2 s window (plus the blink's own width), not just its last second
+    row["blink"] = int(any(now - b < FAST_S + BLINK_SPAN for b in blinks))
+    row["clench"] = int(any(now - c < FAST_S + CLENCH_SPAN for c in clenches))
+    row["p2p"] = p2p_max(fast)
+    row["signal"] = int(latest.get("poorSignal", 200))
+    row["artifact"] = int(row["p2p"] > P2P_MAX or row["clench"] or row["blink"] or row["signal"] >= 25)
+    row["lf"] = float(fast[-FS:].std())                       # adapt's dead-electrode check
+    row["blink_rate"] = sum(1 for b in stream.blink_times if now - 60 < b <= now)   # per minute; logged, not a feature
+    row["slow_clean"] = n_clean
+    row["attention"] = float(latest.get("attention", 0))       # the band's own score: fallback and logs
+    row["meditation"] = float(latest.get("meditation", 0))
+    row["fv"] = FEATURE_VERSION
     return row
 
 
@@ -110,6 +148,10 @@ def list_sessions(user):
     return sorted(glob.glob(os.path.join(user_dir(user), "*.csv")))
 
 
+def raw_path(csv_path):
+    return csv_path[:-4] + ".raw.npz"
+
+
 def model_path(user):
     return os.path.join(MODEL_DIR, f"{slug(user)}_focus.joblib")
 
@@ -118,15 +160,26 @@ def meta_path(user):
     return os.path.join(MODEL_DIR, f"{slug(user)}_focus.json")
 
 
-def save_session(user, rows):
-    os.makedirs(user_dir(user), exist_ok=True)
-    name = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = os.path.join(user_dir(user), name + ".csv")
+def _write_rows(path, rows, session):
     with open(path, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=ROW_FIELDS, extrasaction="ignore")
         w.writeheader()
         for r in rows:
-            w.writerow({**r, "session": name})
+            w.writerow({**r, "session": session})
+
+
+def save_session(user, rows, raw=None, esense=None):
+    """Write the labelled rows, and the raw EEG [(t, value)] plus band readings [(t, poorSignal, attention,
+    meditation)] they came from. Returns the CSV path."""
+    os.makedirs(user_dir(user), exist_ok=True)
+    name = datetime.now().strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(user_dir(user), name + ".csv")
+    _write_rows(path, rows, name)
+    if raw:
+        es = np.array(esense or [], dtype=float).reshape(-1, 4)
+        np.savez_compressed(raw_path(path), raw_t=np.array([t for t, _ in raw], dtype=float),
+                            raw_v=np.array([v for _, v in raw], dtype=np.int32),
+                            es_t=es[:, 0], es_signal=es[:, 1], es_attention=es[:, 2], es_meditation=es[:, 3])
     return path
 
 
@@ -149,29 +202,72 @@ def append_session_index(info: dict):
         w.writerows(rows)
 
 
-def load_rows(user):
+def _read_rows(path):
+    session = os.path.splitext(os.path.basename(path))[0]
+    rows = []
+    with open(path, newline="") as fh:
+        for r in csv.DictReader(fh):
+            row = {}
+            for k, v in r.items():
+                if k in ("label", "session", "task"):
+                    row[k] = v
+                else:
+                    try:
+                        row[k] = float(v)
+                    except (TypeError, ValueError):
+                        row[k] = v
+            row["session"] = session
+            rows.append(row)
+    return rows
+
+
+def rows_from_raw(rows, raw_file):
+    """The same rows with every feature recomputed from the session's raw EEG, by replaying the samples through
+    a stream object (its blink / clench detector included) and calling extract_row at each row's time.
+    Labels, blocks and typing pauses are kept. Rows the replay cannot rebuild are dropped."""
+    d = np.load(raw_file)
+    s = XM20Stream(sim=True)                       # never started: only its buffers and detector are used
+    rt, rv, et = d["raw_t"], d["raw_v"], d["es_t"]
+    es = np.column_stack([d["es_signal"], d["es_attention"], d["es_meditation"]]) if len(et) else np.zeros((0, 3))
+    i = j = 0
+    out = []
+    for r in sorted(rows, key=lambda r: r["t"]):
+        while i < len(rt) and rt[i] <= r["t"]:
+            s._on_raw(float(rt[i]), int(rv[i]))
+            i += 1
+        while j < len(et) and et[j] <= r["t"]:
+            s._on_esense(float(et[j]), {"poorSignal": int(es[j, 0]), "attention": int(es[j, 1]),
+                                        "meditation": int(es[j, 2])})
+            j += 1
+        since = r.get("block_t0")
+        new = extract_row(s, r["t"], since=since if isinstance(since, float) and since > 0 else None)
+        if new is not None:
+            out.append({**new, **{k: r[k] for k in LABEL_FIELDS if k in r}})
+    return out
+
+
+def load_rows(user, report=None):
+    """Every row of every session of this user. Sessions saved with older features are recomputed from their
+    raw EEG (and the CSV rewritten, so it happens once); sessions without raw EEG are skipped and named in
+    `report` (a list) if one is given."""
     rows = []
     for path in list_sessions(user):
-        session = os.path.splitext(os.path.basename(path))[0]
-        with open(path, newline="") as fh:
-            for r in csv.DictReader(fh):
-                row = {}
-                for k, v in r.items():
-                    if k in ("label", "session"):
-                        row[k] = v
-                    else:
-                        try:
-                            row[k] = float(v)
-                        except (TypeError, ValueError):
-                            row[k] = v
-                row["session"] = session
-                rows.append(row)
+        r = _read_rows(path)
+        if any(x.get("fv") != float(FEATURE_VERSION) for x in r):      # older features (or none recorded)
+            raw = raw_path(path)
+            if not os.path.exists(raw):
+                if report is not None:
+                    report.append(os.path.basename(path))
+                continue
+            r = rows_from_raw(r, raw)
+            _write_rows(path, r, os.path.splitext(os.path.basename(path))[0])
+            r = _read_rows(path)
+        rows += r
     return rows
 
 
 def clean_rows(rows):
-    """Rows training may use: labelled, and not an artifact, a block's warm-up or a typing pause (sessions saved
-    before the lapse column existed have none, so all their seconds count as before)."""
+    """Rows training may use: labelled, and not an artifact, a block's warm-up or a typing pause."""
     return [r for r in rows if r.get("label") in LABELS and not r.get("artifact") and not r.get("warmup")
             and not r.get("lapse")]
 
@@ -186,27 +282,23 @@ def load_meta(user):
 
 # ---------------------------------------------------------------- session re-centring
 # The same person's features shift from one session to the next (electrode contact, skin, time of day), and a model
-# trained on raw features reads that shift as focus or relax. On Ben's two sessions, trained on one and tested on the
-# other, the logistic regression scored 73% on raw features and 79% with each session z-scored against itself.
-# So every feature is z-scored against the session it came from:
+# trained on raw features reads that shift as focus or relax. So every feature is z-scored against the session it
+# came from:
 #   training : each collect session against its own mean and sd. Its focus and relax blocks are balanced, so its
 #              mean sits between the two states.
 #   live     : against a running mean and sd of THIS session's clean seconds (SessionCentring). The first
 #              CENTRE_TAU_S seconds are a plain running average, so a session's offset is learned in a few minutes;
 #              after that it moves slowly (time constant CENTRE_TAU_S). For the very first seconds it leans on the
-#              average of the training sessions, worth CENTRE_PRIOR_S seconds of data, which then fades out. Ben's
-#              two sessions differ by 1-1.7 sd on many features, so the training average is only a starting
-#              point: fading after 5 s, the model scored 78% on the other session (73% without re-centring), and
-#              76% when the training average kept a lasting 12% weight. The first half-minute of a session is
-#              unreliable either way, because the running average has only seen one state so far.
+#              average of the training sessions, worth CENTRE_PRIOR_S seconds of data, which then fades out.
+# On Ben's two sessions (old features) this lifted every model's score on the other session by 5-13 points.
+# The first half-minute of a session is unreliable, because the running average has only seen one state so far.
 # The price: a state held for many minutes slowly becomes the new middle, so the estimate is partly relative to your
-# own recent level. Once the first 15 min are past, 4 min of steady low focus have absorbed about a fifth of the
-# drop; earlier in a session, more. Adapt freezes the running average while it has changed the room, so it cannot
-# learn away the lapse it is responding to.
+# own recent level. Adapt freezes the running average while it has changed the room, so it cannot learn away the
+# lapse it is responding to.
 CENTRE_TAU_S = 900
 CENTRE_PRIOR_S = 5
-MODEL_KIND = "l1-logistic, session z-scored"      # models trained by anything else (the old SVM) must be retrained
-L1_C = 0.1                                          # fixed: chosen once on Ben's data, not searched per training
+SVM_C, SVM_GAMMA = 1.0, "scale"                   # fixed, not searched: with a handful of blocks a search fits noise
+MODEL_KIND = f"rbf-svm C={SVM_C:g} gamma={SVM_GAMMA}, session z-scored, features v{FEATURE_VERSION}"
 
 
 def session_stats(X):
@@ -262,20 +354,42 @@ class SessionCentring:
         return (np.asarray(X, dtype=float) - mean) / np.sqrt(np.maximum(var, 1e-18))
 
 
-def l1_logistic():
-    """The classifier: L1 logistic regression, class-balanced. scikit-learn 1.8 replaced penalty= with l1_ratio=."""
-    import sklearn
-    from sklearn.linear_model import LogisticRegression
-    kw = dict(C=L1_C, solver="saga", class_weight="balanced", max_iter=20000)
-    if tuple(int(v) for v in sklearn.__version__.split(".")[:2]) >= (1, 8):
-        return LogisticRegression(l1_ratio=1.0, **kw)
-    return LogisticRegression(penalty="l1", **kw)
+def make_svm():
+    from sklearn.svm import SVC
+    return SVC(C=SVM_C, gamma=SVM_GAMMA, class_weight="balanced")
 
 
-def make_pipeline_l1():
+def make_pipeline_svm():
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
-    return make_pipeline(StandardScaler(), l1_logistic())
+    return make_pipeline(StandardScaler(), make_svm())
+
+
+def calibrated_svm(X, y, blocks):
+    """The final model: scaler + SVM whose scores are turned into probabilities by a sigmoid fitted on
+    out-of-fold scores, with folds grouped by block (ungrouped folds made the old SVM overconfident)."""
+    from sklearn.calibration import CalibratedClassifierCV
+    from sklearn.model_selection import GroupKFold, StratifiedKFold
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    k = min(len(set(blocks)), 5)
+    try:
+        splits = list(GroupKFold(n_splits=k).split(X, y, blocks))
+        return make_pipeline(StandardScaler(), CalibratedClassifierCV(make_svm(), cv=splits, ensemble=False)).fit(X, y)
+    except ValueError:                             # a training fold with one class only: ungrouped, as a last resort
+        cv = StratifiedKFold(n_splits=min(3, int(np.bincount(y).min())))
+        return make_pipeline(StandardScaler(), CalibratedClassifierCV(make_svm(), cv=cv, ensemble=False)).fit(X, y)
+
+
+def attention_bar(att, y, splits):
+    """The band's own attention score alone, the bar the model has to beat: in every fold the best fixed
+    threshold is picked on the training rows and scored on the held-out ones."""
+    pred = np.zeros_like(y)
+    thrs = np.arange(10, 95, 5)
+    for tr, te in splits:
+        best = max(thrs, key=lambda th: float(((att[tr] >= th) == y[tr]).mean()))
+        pred[te] = att[te] >= best
+    return float((pred == y).mean())
 
 
 # ---------------------------------------------------------------- training
@@ -286,17 +400,23 @@ def train(user):
         if meta is None:
             raise ValueError("no focus sessions from anyone yet: run xm20.py collect with your own name first")
         return meta
-    rows = load_rows(user)
+    skipped = []
+    rows = load_rows(user, skipped)
     clean = clean_rows(rows)
     if not clean:
         raise ValueError(f"no training data for {user}: run xm20.py collect first")
     blocks = np.array([f"{r['session']}#{int(r['block'])}" for r in clean])
-    return _fit_and_save(slug(user), rows, clean, cv_groups=blocks, blocks=blocks,
-                         extra={"validation": "leave-blocks-out"})
+    sessions = np.array([r["session"] for r in clean])
+    if len(set(sessions.tolist())) >= 2:
+        groups, validation = sessions, "leave-one-session-out"
+    else:
+        groups, validation = blocks, "leave-blocks-out (one session: not yet tested on a new day)"
+    return _fit_and_save(slug(user), rows, clean, cv_groups=groups, blocks=blocks,
+                         extra={"validation": validation, "skipped_sessions": skipped})
 
 
 def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
-    """Z-score per session, validate (GroupKFold over cv_groups), fit the final L1 logistic regression, save it."""
+    """Z-score per session, validate (GroupKFold over cv_groups), fit the final calibrated SVM, save it."""
     from sklearn.model_selection import GroupKFold, cross_val_predict
     import joblib
 
@@ -304,38 +424,33 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
     sessions = np.array([r["session"] for r in clean])
     X = centre_by_session(X_raw, sessions)          # each session against itself; uses no labels, so no leak
     y = np.array([LABELS.index(r["label"]) for r in clean])
-    groups = np.asarray(cv_groups)
-    uniq = sorted(set(blocks))
-    if len(uniq) < 4 or len(set(y)) < 2:
+    groups, blocks = np.asarray(cv_groups), np.asarray(blocks)
+    uniq = sorted(set(blocks.tolist()))
+    if len(uniq) < 4 or len(set(y.tolist())) < 2:
         raise ValueError(f"need at least 2 focus and 2 relax blocks with clean data, have {len(uniq)} blocks")
-    cv = GroupKFold(n_splits=min(len(set(groups)), 8))
 
-    # one fixed model, no search: the score below is an honest out-of-fold estimate, not the best of many tries
-    pred = cross_val_predict(make_pipeline_l1(), X, y, groups=groups, cv=cv)
+    def validate(g):
+        splits = list(GroupKFold(n_splits=min(len(set(g.tolist())), 8)).split(X, y, g))
+        return cross_val_predict(make_pipeline_svm(), X, y, cv=splits), splits
+
+    # one fixed model, no search: these scores are honest out-of-fold estimates, not the best of many tries
+    try:
+        pred, splits = validate(groups)
+    except ValueError:                               # a held-out group left a fold with one class: fall back to blocks
+        groups, extra = blocks, {**extra, "validation": "leave-blocks-out (a session lacked one condition)"}
+        pred, splits = validate(groups)
     acc = float((pred == y).mean())
     cm = [[int(((y == a) & (pred == b)).sum()) for b in (0, 1)] for a in (0, 1)]
+    blocks_acc = None
+    if not np.array_equal(groups, blocks):           # same-day score as well, for comparison
+        blocks_acc = float((validate(blocks)[0] == y).mean())
 
     per_session = {}
-    for s in sorted(set(r["session"] for r in clean)):
-        idx = np.array([r["session"] == s for r in clean])
+    for s in sorted(set(sessions.tolist())):
+        idx = sessions == s
         per_session[s] = {"rows": int(idx.sum()), "acc": float((pred[idx] == y[idx]).mean())}
 
-    # second opinion: train on the first half of every block, test on the second half. No block-to-block
-    # drift in the way, so it is optimistic, but with only 4 blocks leave-blocks-out can read below chance.
-    tr_idx, te_idx = [], []
-    for g in uniq:
-        idx = sorted((i for i in range(len(clean)) if blocks[i] == g), key=lambda i: clean[i]["t"])
-        h = len(idx) // 2
-        tr_idx += idx[:h]
-        te_idx += idx[h:]
-    within = None
-    if te_idx and len(set(y[tr_idx])) == 2:
-        m2 = make_pipeline_l1().fit(X[tr_idx], y[tr_idx])
-        within = float((m2.predict(X[te_idx]) == y[te_idx]).mean())
-
-    # the bar to beat: the band's own attention score with the best fixed threshold (raw, in-sample, so optimistic)
-    att = X_raw[:, MODEL_FEATURES.index("attention")]
-    att_acc = max(float(((att >= thr).astype(int) == y).mean()) for thr in range(10, 95, 5))
+    att_acc = attention_bar(np.array([r.get("attention", 0) for r in clean], dtype=float), y, splits)
 
     # which features separate the classes within a session (Cohen's d, + means higher when focused)
     d = {}
@@ -343,25 +458,22 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
         a, b = X[y == 1, i], X[y == 0, i]
         sd = math.sqrt((a.var() + b.var()) / 2) or 1e-9
         d[k] = float((a.mean() - b.mean()) / sd)
-    top = sorted(d.items(), key=lambda kv: -abs(kv[1]))[:8]
+    top = sorted(d.items(), key=lambda kv: -abs(kv[1]))
 
-    # final model on everything. Logistic regression gives probabilities directly, so no calibration step.
-    final = make_pipeline_l1().fit(X, y)
-    coef = final[-1].coef_.ravel()
-    weights = sorted(((k, float(c)) for k, c in zip(MODEL_FEATURES, coef) if abs(c) > 1e-9), key=lambda kv: -abs(kv[1]))
+    final = calibrated_svm(X, y, blocks)
 
     # the live starting point for re-centring: the average session (mean of the sessions' means and sds)
     stats = [session_stats(X_raw[sessions == s]) for s in sorted(set(sessions.tolist()))]
     centring = {"mean": np.mean([m for m, _ in stats], axis=0).tolist(), "sd": np.mean([s for _, s in stats], axis=0).tolist(),
                 "tau_s": CENTRE_TAU_S, "prior_s": CENTRE_PRIOR_S}
     meta = {
-        "user": name, "trained": datetime.now().isoformat(timespec="seconds"), "model": MODEL_KIND, "C": L1_C,
-        "n_sessions": len(per_session), "n_blocks": len(uniq), "n_rows": len(rows), "n_clean": len(clean),
-        "n_focus": int((y == 1).sum()), "n_relax": int((y == 0).sum()),
-        "cv_accuracy": acc, "cv_confusion": cm, "per_session": per_session,
-        "within_split_accuracy": within, "attention_only_accuracy": att_acc,
-        "usable": model_usable({"cv_accuracy": acc, "within_split_accuracy": within, "attention_only_accuracy": att_acc}),
-        "weights": weights, "top_features": top, "features": MODEL_FEATURES,
+        "user": name, "trained": datetime.now().isoformat(timespec="seconds"), "model": MODEL_KIND,
+        "feature_version": FEATURE_VERSION, "n_sessions": len(per_session), "n_blocks": len(uniq),
+        "n_rows": len(rows), "n_clean": len(clean), "n_focus": int((y == 1).sum()), "n_relax": int((y == 0).sum()),
+        "cv_accuracy": acc, "cv_confusion": cm, "blocks_accuracy": blocks_acc, "per_session": per_session,
+        "attention_only_accuracy": att_acc,
+        "usable": model_usable({"cv_accuracy": acc, "attention_only_accuracy": att_acc}),
+        "top_features": top, "features": MODEL_FEATURES,
     }
     meta.update(extra)
     if "people" in extra:                     # shared model: accuracy on each person while they were held out
@@ -379,53 +491,20 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
 
 
 # ---------------------------------------------------------------- the shared "user"
-# "user" is everyone at once: its baseline is the average of every person's resting baseline, and its focus model
-# is trained on every person's collect sessions pooled together. Apps use it when no name is given, and for a
-# name that has no usable data of its own. It is rebuilt after every baseline and every collect session.
-def people(with_sessions=False):
-    """Real people (never the shared "user"), optionally only those with focus sessions."""
-    if with_sessions:
-        names = [d for d in os.listdir(DATA_DIR) if os.path.isdir(os.path.join(DATA_DIR, d))] if os.path.isdir(DATA_DIR) else []
-    else:
-        names = known_users()
+# "user" is everyone at once: its focus model is trained on every person's collect sessions pooled together. Apps
+# use it when no name is given, and for a name that has no usable model of its own. It is rebuilt after every
+# collect session.
+def people():
+    """Real people with focus sessions (never the shared "user")."""
+    names = [d for d in os.listdir(DATA_DIR) if os.path.isdir(os.path.join(DATA_DIR, d))] if os.path.isdir(DATA_DIR) else []
     return sorted((n for n in names if not is_shared(n)), key=str.lower)
-
-
-def build_shared_baseline():
-    """Average everyone's resting baselines into profiles/user.json. Returns the profile, or None if nobody has one.
-    Baselines with no alpha response are left out when at least one better one exists. The spread includes how
-    much people differ from each other, so the shared baseline reacts a little less than a personal one."""
-    path = profile_path(SHARED)
-    profs = [(n, load_profile(n)) for n in list_profiles() if not is_shared(n)]
-    profs = [(n, p) for n, p in profs if p and baseline_reference(p)]
-    trusted = [(n, p) for n, p in profs if p.get("quality") in ("good", "weak")]
-    use = trusted or profs
-    if not use:
-        if os.path.exists(path):
-            os.remove(path)
-        return None
-    shared = {"name": SHARED, "created": datetime.now().isoformat(timespec="seconds"),
-              "quality": f"shared by {len(use)} {'person' if len(use) == 1 else 'people'}" + ("" if trusted else ", unverified"),
-              "shared_from": [n for n, _ in use]}
-    for cond in ("eyes_open", "eyes_closed"):
-        means = [p.get(cond, {}).get("mean", {}) for _, p in use]
-        sds = [p.get(cond, {}).get("sd", {}) for _, p in use]
-        keys = set.intersection(*(set(m) for m in means)) if means else set()
-        mean = {k: float(np.mean([m[k] for m in means])) for k in keys}
-        sd = {k: float(math.sqrt(np.mean([s.get(k, 0.0) ** 2 for s in sds]) + np.var([m[k] for m in means]))) for k in keys}
-        shared[cond] = {"mean": mean, "sd": sd, "n": int(sum(p.get(cond, {}).get("n", 0) for _, p in use))}
-    shared["alpha_reactivity"] = float(np.mean([p.get("alpha_reactivity", 0.0) for _, p in use]))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(shared, fh, indent=2)
-    return shared
 
 
 def train_shared():
     """Pool every person's clean collect data into models/user_focus.*. Validated leave-ONE-PERSON-out, because
     the question is how it does on someone it has never seen; usable only with 2+ people. None if nobody has data."""
     rows, clean = [], []
-    for p in people(with_sessions=True):
+    for p in people():
         r = load_rows(p)
         for row in r:
             row["person"] = p
@@ -448,60 +527,56 @@ def train_shared():
 
 
 def rebuild_shared():
-    """Rebuild the shared baseline and model. Returns (baseline or None, model meta or None, error text or None)."""
-    base = build_shared_baseline()
+    """Rebuild the shared model. Returns (model meta or None, error text or None)."""
     try:
-        return base, train_shared(), None
+        return train_shared(), None
     except ValueError as e:
         for f in (model_path(SHARED), meta_path(SHARED)):      # too little pooled data: drop a stale model
             if os.path.exists(f):
                 os.remove(f)
-        return base, None, str(e)
+        return None, str(e)
 
 
 def is_current(meta):
-    """True for a model trained by this file. Older ones (the RBF-SVM) have no re-centring data and must be retrained."""
-    return bool(meta) and meta.get("model") == MODEL_KIND
+    """True for a model trained by this file on the current features. Anything older must be retrained."""
+    return bool(meta) and meta.get("model") == MODEL_KIND and meta.get("features") == MODEL_FEATURES
 
 
 def model_usable(meta):
-    """Apps use the model only when it is clearly better than guessing and than the band's attention score."""
+    """Apps use the model only when it is clearly better than guessing and not worse than the band's own score."""
     cv = meta.get("cv_accuracy") or 0.0
-    within = meta.get("within_split_accuracy") or 0.0
     att = meta.get("attention_only_accuracy") or 0.0
-    return cv >= 0.6 and cv >= att - 0.05 or (cv >= 0.45 and within >= 0.75)
+    return cv >= 0.6 and cv >= att - 0.05
 
 
 def verdict(meta):
     acc = meta["cv_accuracy"]
-    within = meta.get("within_split_accuracy") or 0.0
     if acc >= 0.85:
         return "strong: ready for live use"
     if acc >= 0.75:
         return "usable: fine for logs and nudges, expect some flicker"
-    if acc >= 0.65:
-        return "weak: collect 2-3 more sessions, keep your face still during focus blocks"
-    if within >= 0.75:
-        return ("the two conditions differ inside a block but drift between blocks: "
-                "another session (ideally with the other condition first) should fix this")
+    if acc >= 0.6:
+        return "weak: collect 2-3 more sessions, on other days, and keep your face still during focus blocks"
     return ("near chance: focus and relax did not differ in the signal. Make the focus task harder, "
             "keep your gaze on the dot in both, and collect again")
 
 
 def format_report(meta):
     cm = meta["cv_confusion"]
-    within = meta.get("within_split_accuracy")
     title = (f"Shared focus model 'user' ({len(meta['people'])} {'person' if len(meta['people']) == 1 else 'people'}: "
              f"{', '.join(meta['people'])})" if "people" in meta else f"Focus model for {meta['user']}")
     lines = [
         f"{title}   trained {meta['trained'][:16].replace('T', ' ')}",
         f"  data   : {meta['n_sessions']} session(s), {meta['n_blocks']} blocks, {meta['n_rows']} rows, "
         f"{meta['n_clean']} clean ({meta['n_focus']} focus / {meta['n_relax']} relax)",
-        f"  model  : {meta.get('model', 'RBF-SVM (old: retrain)')}, C={meta.get('C')}",
+        f"  model  : {meta.get('model', 'old version: retrain')}",
         f"  score  : {meta.get('validation', 'leave-blocks-out')} accuracy {meta['cv_accuracy']*100:.1f}%"
-        + ("   <- harsh with only 4 blocks, can read below 50%" if meta["n_blocks"] <= 4 and "people" not in meta else ""),
-        f"           within-block split (optimistic): {within*100:.1f}%" if within is not None else "           within-block split: n/a",
-        f"  bar    : band attention score alone, best threshold: {meta['attention_only_accuracy']*100:.1f}%",
+        + ("   <- harsh with only 4 blocks" if meta["n_blocks"] <= 4 and "people" not in meta else ""),
+    ]
+    if meta.get("blocks_accuracy") is not None:
+        lines.append(f"           same-day (leave-blocks-out): {meta['blocks_accuracy']*100:.1f}%")
+    lines += [
+        f"  bar    : band attention score alone, threshold picked per fold: {meta['attention_only_accuracy']*100:.1f}%",
         f"  apps   : {'will USE this model' if meta.get('usable') else 'will NOT use this model yet (attention score instead)'}",
         f"  confusion (rows = truth)      predicted relax   predicted focus",
         f"      actual relax              {cm[0][0]:>13}   {cm[0][1]:>15}",
@@ -515,61 +590,30 @@ def format_report(meta):
             lines.append(f"  session {s}: {v['acc']*100:.0f}% over {v['rows']} rows")
     feats = ", ".join(f"{k} ({'+' if v > 0 else ''}{v:.1f})" for k, v in meta["top_features"][:6])
     lines.append(f"  most separating features (d, + = higher when focused): {feats}")
-    if meta.get("weights") is not None:
-        w = meta["weights"]
-        lines.append(f"  model weights ({len(w)} of {len(meta['features'])} features in use, + = pushes towards focus): "
-                     + ", ".join(f"{k} {v:+.2f}" for k, v in w[:8]))
+    if meta.get("skipped_sessions"):
+        lines.append(f"  skipped (old features, no raw EEG to recompute them): {', '.join(meta['skipped_sessions'])}")
     lines.append(f"  verdict: {verdict(meta)}")
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------- one person's data
-# Each person's baseline profile (data/profiles/<name>.json) and focus model (models/<name>_focus.*) share
-# the same slug, so the live apps can pick the best source that exists for them:
-#   1. "model"     their trained focus model, when it is usable (see model_usable) and current (see is_current)
-#   2. "baseline"  their eyes-open baseline: how far engagement / alpha-beta / attention move from rest
-#   3. "attention" the band's own attention score, when there is neither
-#   then the shared "user" (everyone pooled), for anyone without usable data of their own:
-#   4. "user_model"    the shared focus model, when it is usable (2+ people, tested on people it had not seen)
-#   5. "user_baseline" the shared baseline (everyone's resting baselines averaged)
-# The order is: own model > shared model > own baseline > shared baseline > attention. A model that was tested
-# on held-out people beats a hand-weighted baseline rule, even when the baseline is your own.
-# (Logs written before 2026-11-11 say "svm" / "user_svm" for sources 1 and 4.)
-SOURCE_LABELS = {"model": "your focus model", "baseline": "your baseline",
-                 "user_model": "the shared 'user' model", "user_baseline": "the shared 'user' baseline",
+# ---------------------------------------------------------------- whose model the apps use
+# The one fallback rule, in order:
+#   1. "model"       the person's own focus model, when it is current and usable (see is_current, model_usable)
+#   2. "user_model"  the shared model pooled from everyone, when it is usable (2+ people, tested on held-out people)
+#   3. "attention"   the band's own attention score
+# (Logs written before 2026-11-11 may also say "baseline" / "user_baseline", or "svm" / "user_svm" for 1 and 2.)
+SOURCE_LABELS = {"model": "your focus model", "user_model": "the shared 'user' model",
                  "attention": "the band's attention score"}
-BASELINE_KEYS = ("engage", "relax", "attention")
-BASELINE_WEIGHTS = {"engage": 0.4, "relax": -0.3, "attention": 0.3}    # + = pushes toward focused
-
-
-def baseline_reference(profile):
-    """Eyes-open mean / sd of the keys the baseline estimate uses, or None if the profile lacks them."""
-    eo = (profile or {}).get("eyes_open", {})
-    mean, sd = eo.get("mean", {}), eo.get("sd", {})
-    if not all(k in mean for k in BASELINE_KEYS):
-        return None
-    ref = {}
-    for k in BASELINE_KEYS:
-        floor = 10.0 if k == "attention" else 0.25 * abs(mean[k])     # 20 s of rest gives a narrow sd
-        ref[k] = (float(mean[k]), max(float(sd.get(k, 0.0)), floor, 1e-6))
-    return {"ref": ref, "created": profile.get("created", ""), "quality": profile.get("quality", "?")}
-
-
-def baseline_p(row, ref):
-    """Focus probability from how far this second sits from the user's resting eyes-open baseline.
-    Resting looks like ~45% (distracted side of the line); clearly more engaged than rest climbs past 55%."""
-    z = sum(w * (row[k] - ref[k][0]) / ref[k][1] for k, w in BASELINE_WEIGHTS.items())
-    z = max(-4.0, min(4.0, z))
-    return 1.0 / (1.0 + math.exp(-(1.2 * z - 0.2)))
 
 
 def known_users():
-    """Everyone with a baseline, focus data or a model, by slug."""
-    names = set(list_profiles())
-    if os.path.isdir(DATA_DIR):
-        names |= {d for d in os.listdir(DATA_DIR) if os.path.isdir(os.path.join(DATA_DIR, d))}
+    """Everyone with focus data or a model, by slug, plus the current user."""
+    names = set(people())
     if os.path.isdir(MODEL_DIR):
         names |= {f[:-len("_focus.json")] for f in os.listdir(MODEL_DIR) if f.endswith("_focus.json")}
+    cur = current_user()
+    if cur:
+        names.add(cur)
     return sorted(names, key=str.lower)
 
 
@@ -579,32 +623,27 @@ def _usable_meta(name):
 
 
 def pick_source(name):
-    """(source, own model meta, own baseline ref, shared model meta, shared baseline ref) - the ONE fallback rule."""
+    """(source, own model meta, shared model meta) - the ONE fallback rule."""
     s = slug(name)
     own_meta = None if is_shared(s) else _usable_meta(s)
-    own_base = None if is_shared(s) else baseline_reference(load_profile(s))
     sh_meta = _usable_meta(SHARED)
-    sh_base = baseline_reference(load_profile(SHARED))
-    source = ("model" if own_meta else "user_model" if sh_meta else "baseline" if own_base
-              else "user_baseline" if sh_base else "attention")
-    return source, own_meta, own_base, sh_meta, sh_base
+    source = "model" if own_meta else "user_model" if sh_meta else "attention"
+    return source, own_meta, sh_meta
 
 
 def user_summary(name):
     """What data exists for this person and which source the apps will use.
     Returns {"source": ..., "lines": [(text, ok_bool), ...]} for name screens."""
     s = slug(name)
-    source, own_meta, own_base, sh_meta, sh_base = pick_source(s)
+    source, own_meta, sh_meta = pick_source(s)
     lines = []
     if is_shared(s):
         m = load_meta(SHARED)
-        lines.append((f"shared baseline: {sh_base['quality']}" if sh_base else "shared baseline: nobody has a baseline yet",
-                      bool(sh_base)))
         if sh_meta:
             lines.append((f"shared model: {len(sh_meta['people'])} people, {sh_meta['cv_accuracy'] * 100:.0f}% on people "
                           "it had not seen", True))
         elif m and not is_current(m):
-            lines.append(("shared model: from the old SVM, rebuilt after the next baseline or collect", False))
+            lines.append(("shared model: from an older version, rebuilt after the next collect", False))
         elif m and len(m.get("people", [])) < 2:
             lines.append((f"shared model: waiting for a 2nd person ({len(m.get('people', []))} so far)", False))
         elif m:
@@ -612,41 +651,35 @@ def user_summary(name):
         else:
             lines.append(("shared model: nobody has collected focus data yet", False))
         return {"slug": s, "source": source, "lines": lines, "new": False, "shared": True}
-    prof = load_profile(s)
     meta = load_meta(s)
     n_sess = len(list_sessions(s))
-    if own_base:
-        lines.append((f"baseline: {own_base['created'][:10]}  ({own_base['quality']})", True))
-    else:
-        lines.append(("baseline: none yet", False))
     if own_meta:
         lines.append((f"focus model: {own_meta['cv_accuracy'] * 100:.0f}% accurate, {own_meta['n_sessions']} session(s)", True))
     elif meta and not is_current(meta):
-        lines.append(("focus model: from the old SVM, run  xm20.py train  to rebuild it", False))
+        lines.append(("focus model: from an older version, run  xm20.py train  to rebuild it", False))
     elif meta:
         lines.append((f"focus model: too weak to use yet ({meta['cv_accuracy'] * 100:.0f}%), collect again", False))
     elif n_sess:
         lines.append((f"focus model: {n_sess} session(s) recorded, not trained yet", False))
     else:
-        lines.append(("focus model: none yet", False))
-    return {"slug": s, "source": source, "lines": lines, "new": not (prof or meta or n_sess), "shared": False}
+        lines.append(("focus model: none yet, run the focus collector", False))
+    return {"slug": s, "source": source, "lines": lines, "new": not (meta or n_sess), "shared": False}
 
 
 # ---------------------------------------------------------------- live classifier
 class FocusClassifier:
-    """The user's focus estimate from the best data they have: focus model, else baseline, else attention score.
-    With a focus model, every clean second also feeds the session re-centring (see SessionCentring)."""
+    """The user's focus estimate from the best data they have: their focus model, else the shared one, else the
+    band's attention score. With a model, every clean second also feeds the session re-centring."""
 
-    def __init__(self, user=None, on_th=0.6, off_th=0.4, on_dwell=2, off_dwell=3, ema=0.35):
+    def __init__(self, user=None, ema=0.35):
         self.user = slug(user or current_user() or SHARED)
         self.model, self.features, self.meta = None, MODEL_FEATURES, {}
         self.centring = None
-        self.reason = ""                      # why the person's own model is not being used, if it exists but is weak
-        self.baseline = None
-        self.source, own_meta, own_base, sh_meta, sh_base = pick_source(self.user)
+        self.reason = ""                      # why the person's own model is not being used, if it exists
+        self.source, own_meta, _ = pick_source(self.user)
         own = load_meta(self.user) if not is_shared(self.user) else None
         if own and not is_current(own):
-            self.reason = "your focus model is from the old SVM (run xm20.py train to rebuild it)"
+            self.reason = "your focus model is from an older version (run xm20.py train to rebuild it)"
         elif own and not own_meta:
             self.reason = (f"your focus model is too weak ({(own.get('cv_accuracy') or 0)*100:.0f}% vs attention "
                            f"{(own.get('attention_only_accuracy') or 0)*100:.0f}%)")
@@ -659,18 +692,18 @@ class FocusClassifier:
                 self.centring = SessionCentring(c["mean"], c["sd"], c.get("tau_s", CENTRE_TAU_S),
                                                 c.get("prior_s", CENTRE_PRIOR_S))
                 self._focus_col = list(self.model.classes_).index(1)
-            except Exception:  # noqa: BLE001  unreadable or old model file: fall through to the baselines
+            except Exception:  # noqa: BLE001  unreadable model file: the band's score is all that is left
                 self.model = self.centring = None
-                self.source = "baseline" if own_base else "user_baseline" if sh_base else "attention"
-        if self.source in ("baseline", "user_baseline"):
-            self.baseline = own_base if self.source == "baseline" else sh_base
-        self.on_th, self.off_th, self.on_dwell, self.off_dwell, self.ema = on_th, off_th, on_dwell, off_dwell, ema
+                self.source = "attention"
+        self.ema = ema
         self.p_raw = None
         self.p = None
         self.state = "unknown"            # "focused" / "unfocused": derived from the level
         self.level = "unknown"            # one of LEVELS, see above
         self.level_since = None
         self.last_artifact = False
+        self.noisy = False                # fewer than CLEAN_MIN clean seconds in the last minute
+        self.recent = collections.deque() # (t, clean) over the last CLEAN_WINDOW_S
         self.hist = collections.deque(maxlen=3600)
         self._lvl = None
         self._lvl_cand, self._lvl_n = None, 0
@@ -683,28 +716,35 @@ class FocusClassifier:
     def score(self):
         return int(round(100 * self.p)) if self.p is not None else 0
 
+    def clean_per_min(self):
+        return sum(c for _, c in self.recent)
+
     def describe(self):
-        """(one-line explanation of the data in use, True if it is the user's own data)."""
+        """(one-line explanation of the data in use, True if it is a trained model)."""
         if self.source == "model":
             mt = self.meta
             return (f"Using your focus model  ·  {mt.get('cv_accuracy', 0) * 100:.0f}% accuracy  ·  "
                     f"{mt.get('n_sessions', 0)} session(s)  ·  trained {mt.get('trained', '')[:10]}"), True
-        if self.source == "baseline":
-            why = self.reason or "no focus model yet"
-            return (f"Using your baseline from {self.baseline['created'][:10]} ({self.baseline['quality']})  ·  "
-                    f"{why}: run the focus collector for a sharper estimate"), True
         shared = is_shared(self.user)
-        tail = "" if shared else (f"  ·  {self.reason or 'no data of your own yet'}: run the baseline and the focus "
-                                  f"collector as {self.user} for a personal estimate")
+        tail = "" if shared else (f"  ·  {self.reason or 'no model of your own yet'}: run the focus collector "
+                                  f"as {self.user} for a personal estimate")
         if self.source == "user_model":
             mt = self.meta
             return (f"Using the shared 'user' model  ·  {len(mt.get('people', []))} people  ·  "
                     f"{mt.get('cv_accuracy', 0) * 100:.0f}% on people it had not seen" + tail), True
-        if self.source == "user_baseline":
-            return f"Using the shared 'user' baseline  ·  {self.baseline['quality']}" + tail, True
-        why = f"{self.reason}, and no baseline" if self.reason else "No baseline or focus model"
-        return (f"{why} for {self.user}, and no shared data yet: showing the band's attention score. "
-                "Run the baseline, then the focus collector."), False
+        why = self.reason or "No focus model"
+        return (f"{why} for {self.user}, and no shared model yet: showing the band's attention score. "
+                "Run the focus collector (xm20.py collect)."), False
+
+    def track(self, row):
+        """Count clean seconds over the last minute; sets and returns self.noisy (adapt calls this directly)."""
+        t = row.get("t", time.time())
+        self.recent.append((t, not row.get("artifact")))
+        while self.recent and self.recent[0][0] <= t - CLEAN_WINDOW_S:
+            self.recent.popleft()
+        full = t - self.recent[0][0] >= CLEAN_WINDOW_S - 1.5
+        self.noisy = full and self.clean_per_min() < CLEAN_MIN
+        return self.noisy
 
     def observe(self, row):
         """Feed one CLEAN second to the session re-centring (update() does this itself; adapt calls it directly)."""
@@ -716,13 +756,12 @@ class FocusClassifier:
         if self.source in ("model", "user_model"):
             x = self.centring.transform(np.array([[row[k] for k in self.features]], dtype=float))
             return float(self.model.predict_proba(x)[0][self._focus_col])
-        if self.source in ("baseline", "user_baseline"):
-            return baseline_p(row, self.baseline["ref"])
         return float(row.get("attention", 0)) / 100.0
 
     def update(self, row):
         if row is None:
             return self.p
+        self.track(row)
         if not row.get("artifact"):
             self.observe(row)
         self.p_raw = self.predict_raw(row)
@@ -730,7 +769,10 @@ class FocusClassifier:
         if not self.last_artifact:                       # hold the estimate through artifacts
             self.p = self.p_raw if self.p is None else self.ema * self.p_raw + (1 - self.ema) * self.p
         t = row.get("t", time.time())
-        if self.p is not None:
+        if self.noisy:
+            self._lvl, self._lvl_cand, self._lvl_n = None, None, 0
+            self.level, self.state, self.level_since = "unknown", "unknown", None
+        elif self.p is not None:
             self._update_level(self.p, t)
         self.hist.append((t, self.p, self.level, self.last_artifact))
         return self.p
@@ -749,7 +791,8 @@ class FocusClassifier:
             self._lvl_n += 1
         else:
             self._lvl_cand, self._lvl_n = new, 1
-        if cur is None or self._lvl_n >= LEVEL_DWELL:
+        need = LEVEL_DWELL_UP if cur is None or new > cur else LEVEL_DWELL_DOWN
+        if cur is None or self._lvl_n >= need:
             self._lvl = new
             self.level = LEVELS[new][0]
             self.level_since = t
@@ -768,7 +811,7 @@ def cli(argv=None):
             info = user_summary(u)
             print(f"{u:20} " + "   ".join(t for t, _ in info["lines"]) + f"   -> apps use {SOURCE_LABELS[info['source']]}")
         if not users:
-            print("no users yet: run xm20.py baseline, then xm20.py collect")
+            print("no users yet: run xm20.py collect")
     elif cmd == "train":
         if not user:
             sys.exit("no current user: pass a name, e.g.  python xm20.py train alice")

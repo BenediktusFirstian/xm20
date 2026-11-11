@@ -1,11 +1,12 @@
 """
 xm20/svm.py - READ-ONLY COPY of the focus model as it was with the RBF-SVM (until 2026-11-11). Nothing imports it.
 
-It is kept for reading: compare _fit_and_save() here with the one in xm20/focus_model.py, which replaced the
-grid-searched, calibrated SVM with an L1 logistic regression on features z-scored per session. On Ben's two
-sessions this SVM scored 72% on held-out blocks and 64% on a session it was not trained on; the replacement
-scores 78% and 78%. Running this file does nothing: its train command would overwrite the live model files in
-models/, so the __main__ block below only prints a note.
+It is kept for reading. History: an L1 logistic regression replaced this SVM on 2026-11-11, and later that day
+xm20/focus_model.py went back to an RBF-SVM, with new features (1/f slope, periodic band power, Hjorth, muscle),
+session re-centring, fixed C / gamma instead of this file's self-scoring grid search, and calibration on folds
+grouped by block instead of this file's ungrouped ones. Compare the two _fit_and_save() functions.
+This file no longer imports: the baseline profiles and old features it uses were removed in that rework.
+Read it, do not run it.
 
 The original docstring follows.
 

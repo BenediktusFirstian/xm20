@@ -12,7 +12,7 @@ Two graphs and an info panel
   right   predicted state and why, signal quality, the main band ratios, the band's own attention and
           meditation scores, blinks, clenches, device
 
-No user, baseline or model. The predicted state comes from the raw EEG alone: contact and artifact checks,
+No user or model. The predicted state comes from the raw EEG alone: contact and artifact checks,
 then the band ratios compared with this session's own quiet seconds (so it needs a 30 s warm-up).
 Nothing is saved unless --log is given.
 
