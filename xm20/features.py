@@ -6,14 +6,21 @@ forehead / jaw muscle above about 20-25 Hz (Whitham 2007: scalp power above 20 H
 muscle paralysis). So every EEG feature here is taken from 3-25 Hz, and muscle gets one explicit feature of its
 own instead of hiding inside "beta" and "gamma".
 
-Fast, from the last 2 s (changes every second):
+Blinks are cut out, not waited out: a 2 s spectrum that touches a blink or clench is left aside and the
+features come from the ones that do not, so a second near a blink still gets a value (dropping those seconds
+threw away about half the data at a resting blink rate, and more when the mind wanders, because people blink
+more then).
+
+Fast, from the newest clean 2 s (changes every second):
     f, X = spectrum(raw)              Hann-windowed power spectrum, 0.5 Hz bins
     hjorth(f, X)                      (mobility, complexity) of the 3-25 Hz signal, from its spectral moments
-    muscle(raw)                       log10 roughness (RMS of the first difference): forehead and jaw tension
+    muscle(raw, keep)                 log10 roughness (RMS of the first difference): forehead and jaw tension;
+                                      keep = clean_mask(ts, bad) leaves the blink samples out
     p2p_max(raw)                      largest peak-to-peak swing in any 0.5 s of the window (big movements)
 Slow, from the last 8 s (smoother, about 4 s behind):
-    f, P, n = slow_spectrum(ts, v, bad)   median of the 2 s spectra taken every 0.5 s that miss every blink
-                                          and clench; n = how many were clean
+    f, clean, every = window_spectra(ts, v, bad)   the 2 s spectra taken every 0.5 s, newest first; `clean`
+                                          are those that miss every blink and clench
+    f, P, n = slow_spectrum(ts, v, bad)   log-average of the clean ones (see log_average); n = how many
     aperiodic(f, P)                   (exponent, offset) of a robust 1/f line over 3-25 Hz, the alpha peak left out.
                                       The theta/beta ratio is mostly a stand-in for this exponent (r = 0.77 in 111
                                       people, Donoghue 2020), and the exponent tracks arousal (Lendner 2020)
@@ -49,10 +56,27 @@ def p2p_max(sig, span=FS // 2):
     return float(max(np.ptp(sig[i:i + span]) for i in range(0, max(len(sig) - span, 0) + 1, span)))
 
 
-def muscle(sig):
-    """log10 of the RMS first difference: fast wiggle, which at the forehead is mostly muscle."""
+def clean_mask(ts, bad):
+    """True for every sample time outside all the bad (start, end) intervals."""
+    ts = np.asarray(ts, dtype=float)
+    keep = np.ones(len(ts), dtype=bool)
+    for a, b in bad:
+        keep &= (ts < a) | (ts > b)
+    return keep
+
+
+def muscle(sig, keep=None):
+    """log10 of the RMS first difference: fast wiggle, which at the forehead is mostly muscle.
+    keep: optional mask of the samples to use (clean_mask), so a blink's steep sides do not count as muscle;
+    it is ignored when it leaves less than a quarter of a second."""
     sig = np.asarray(sig, dtype=float)
-    return float(np.log10(np.sqrt(np.mean(np.diff(sig) ** 2)) + 1e-6))
+    d = np.diff(sig)
+    if keep is not None:
+        keep = np.asarray(keep, dtype=bool)
+        ok = keep[1:] & keep[:-1]
+        if ok.sum() >= FS // 4:
+            d = d[ok]
+    return float(np.log10(np.sqrt(np.mean(d ** 2)) + 1e-6))
 
 
 def hjorth(f, X):
@@ -65,10 +89,10 @@ def hjorth(f, X):
     return float(mobility), float(np.sqrt(m4 / m2) / mobility)
 
 
-def slow_spectrum(ts, v, bad=(), seg_s=FAST_S, hop_s=SEG_HOP_S, margin=0.1):
-    """Median of the 2 s Hann spectra that start every 0.5 s across the given samples (newest first), skipping
-    any that touch a bad (start, end) interval or swing more than P2P_MAX. If none is clean, all of them are
-    used. Returns (f, P, number of clean spectra). The median also shrugs off an artifact the detector missed."""
+def window_spectra(ts, v, bad=(), seg_s=FAST_S, hop_s=SEG_HOP_S, margin=0.1):
+    """The 2 s Hann spectra that start every 0.5 s across the given samples, newest first.
+    Returns (f, clean, every): `clean` are the ones that touch no bad (start, end) interval and swing no more
+    than P2P_MAX, `every` is all of them. every[0] is the spectrum of the last 2 s."""
     ts, v = np.asarray(ts, dtype=float), np.asarray(v, dtype=float)
     n, hop = int(seg_s * FS), int(hop_s * FS)
     ends = list(range(len(v), n - 1, -hop)) or [len(v)]
@@ -80,8 +104,23 @@ def slow_spectrum(ts, v, bad=(), seg_s=FAST_S, hop_s=SEG_HOP_S, margin=0.1):
         t0, t1 = ts[s] - margin, ts[e - 1] + margin
         if not any(a < t1 and b > t0 for a, b in bad) and p2p_max(v[s:e]) <= P2P_MAX:
             clean.append(X)
-    use = clean or every
-    return f, np.median(np.vstack(use), axis=0), len(clean)
+    return f, clean, every
+
+
+def log_average(spectra):
+    """Geometric mean of some spectra (the average of their logs), bin by bin.
+    Why not the median, as before: the median of n noisy spectra sits lower the more of them there are (about
+    0.69 of the true level for many, 1.0 for two), so the level of the result moved with the NUMBER of clean
+    spectra, which is to say with how often the person blinked. The log-average is off by the same factor for
+    any n, and one odd spectrum still moves it far less than it would move a plain mean."""
+    return np.exp(np.mean(np.log(np.vstack(spectra) + 1e-12), axis=0))
+
+
+def slow_spectrum(ts, v, bad=(), seg_s=FAST_S, hop_s=SEG_HOP_S, margin=0.1):
+    """log_average of the clean window_spectra. If none is clean, all of them are used. Returns (f, P, number
+    of clean spectra)."""
+    f, clean, every = window_spectra(ts, v, bad, seg_s, hop_s, margin)
+    return f, log_average(clean or every), len(clean)
 
 
 def aperiodic(f, P):

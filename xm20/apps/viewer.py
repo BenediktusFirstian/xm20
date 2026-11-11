@@ -8,12 +8,14 @@ xm20.py viewer - live view of the XM20 (XMind20) band: the raw EEG, the brainwav
 
 Two graphs and an info panel
   top     raw EEG, last 5 s (blue line = blink, red line = jaw clench)
-  bottom  delta / theta / alpha / beta / gamma: each band's share of the signal, last 60 s
+  bottom  delta / theta / alpha / beta / gamma: each band's share of the signal, last 60 s. Delta is
+          labelled "eyes" and gamma "muscle", because at the forehead that is mostly what they are
   right   predicted state and why, signal quality, the main band ratios, the band's own attention and
           meditation scores, blinks, clenches, device
 
 No user or model. The predicted state comes from the raw EEG alone: contact and artifact checks,
-then the band ratios compared with this session's own quiet seconds (so it needs a 30 s warm-up).
+then ratios of theta, alpha and beta (4-25 Hz, blinks and clenches cut out) and the signal's roughness
+(muscle), compared with this session's own quiet seconds (so it needs a 30 s warm-up).
 Nothing is saved unless --log is given.
 
 Caveat: one dry forehead electrode. The bands and states are standard heuristics, not clinical measurements.
@@ -32,6 +34,7 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.ticker import PercentFormatter
 
 from xm20.stream import XM20Stream, FS
+from xm20.features import BANDS, SLOW_S, slow_spectrum, clean_mask, muscle
 from xm20.paths import RAW_DIR
 
 SIM = "--sim" in sys.argv
@@ -43,8 +46,15 @@ if "--seconds" in sys.argv:
     except (IndexError, ValueError):
         pass
 
-BAND_DEFS = [("Delta", 1, 4), ("Theta", 4, 8), ("Alpha", 8, 13), ("Beta", 13, 30), ("Gamma", 30, 45)]
+# The graph shows everything the electrode picks up. Beta stops at 25 Hz, as in the focus features: above that
+# the forehead signal is mostly muscle, and below 4 Hz mostly the eyes, so those two bands are labelled as such
+# and take no part in the predicted state.
+BAND_DEFS = [("Delta", 1, 4), ("Theta", 4, 8), ("Alpha", 8, 13), ("Beta", 13, 25), ("Gamma", 25, 45)]
+BAND_LABELS = {"Delta": "Delta (eyes)", "Gamma": "Gamma (muscle)"}
 BAND_COLORS = ["#6c5ce7", "#0984e3", "#00b894", "#e1a100", "#d63031"]
+SLOW_N = int(SLOW_S * FS)
+CLEAN_MIN = 2             # fewer blink-free 2 s spectra than this in the last 8 s: the ratios are not trusted
+EYES_CLOSED_ALPHA = 0.4   # alpha's share of theta + alpha + beta; about a quarter with no alpha rhythm at all
 RAW_S = 5                 # span of the EEG graph
 BANDS_S = 60              # span of the band graph
 STEP_S = 0.25             # refresh and analysis step
@@ -112,8 +122,13 @@ def rolling(values, n=4):
 
 # ---------------------------------------------------------------- analysis
 class Analyzer:
-    """Band shares and ratios every step, and a predicted state from them. No user data of any kind."""
-    KEYS = ("relax", "engage", "drowsy", "tension", "Alpha")
+    """Band shares for the graph and ratios for the predicted state, every step. No user data of any kind.
+
+    The graph's shares come straight from the last 2 s, eyes and muscle included. The state does not: its
+    ratios use theta, alpha and beta (4-25 Hz) only, from the median of the last 8 s of 2 s spectra that miss
+    every blink and clench (the focus model's slow spectrum). Delta used to sit in the "drowsy" ratio, and at
+    the forehead delta is mostly eye movement, so a few blinks read as drowsiness."""
+    KEYS = ("relax", "engage", "drowsy", "tension", "alpha")
 
     def __init__(self, stream: XM20Stream):
         self.s = stream
@@ -121,6 +136,7 @@ class Analyzer:
         n = int(HISTORY_S / STEP_S)
         self.hist = collections.deque(maxlen=n)
         self.base = {k: collections.deque(maxlen=n) for k in self.KEYS}   # smoothed values from quiet seconds
+        self.sm = None                  # the last smoothed ratios, held while no step is clean
         self.state, self.why = "warming up", ""
         self.state_since = self.t0
         self.cand, self.cand_since = None, self.t0
@@ -138,21 +154,32 @@ class Analyzer:
         if len(s.raw) < FS * 2:
             return None
         now = time.time()
-        raw = np.array([v for _, v in list(s.raw)[-FS * 2:]], dtype=float)
-        rb = rel_bands(raw)
-        a, b, th, d, g = (rb[k] for k in ("Alpha", "Beta", "Theta", "Delta", "Gamma"))
+        tail = list(s.raw)[-SLOW_N:]
+        ts = np.array([t for t, _ in tail], dtype=float)
+        v = np.array([x for _, x in tail], dtype=float)
+        raw = v[-FS * 2:]
+        rb = rel_bands(raw)                           # for the graph: eyes and muscle included
+        bad = s.bad_intervals(now, SLOW_S + 1)
+        f, P, n_clean = slow_spectrum(ts, v, bad)     # for the state: blinks and clenches cut out
+        th, a, b = (float(P[(f >= lo) & (f < hi)].sum()) for lo, hi in
+                    (BANDS["theta"], BANDS["alpha"], BANDS["beta"]))
         m = {"t": now, "signal": s.latest.get("poorSignal", 200),
              "relax": a / (b + 1e-6),                 # alpha/beta: up when calm
-             "engage": b / (a + th + 1e-6),           # beta/(alpha+theta): up when mentally busy
-             "drowsy": (th + d) / (a + b + 1e-6),     # slow waves against fast ones
-             "tension": (b + g) / (a + th + 1e-6),    # fast waves, which forehead muscle also produces
+             "engage": b / (a + th + 1e-6),           # beta/(alpha+theta), beta to 25 Hz: up when mentally busy
+             "drowsy": th / (a + b + 1e-6),           # theta against the faster rhythms; no delta (the eyes)
+             "tension": muscle(raw, clean_mask(ts[-len(raw):], bad)),   # roughness of the raw signal: muscle
+             "alpha": a / (th + a + b + 1e-6),        # alpha's share of the EEG range
+             "strongest": max((("Theta", th), ("Alpha", a), ("Beta", b)), key=lambda kv: kv[1])[0],
              "p2p": float(raw[-FS // 2:].max() - raw[-FS // 2:].min()), **rb}
         artifact = s.seconds_since_clench() < 1.5 or m["p2p"] > 600
         m["artifact"] = artifact
+        m["skip"] = artifact or n_clean < CLEAN_MIN   # too much blinking to trust the ratios: not a state by itself
         self.hist.append(m)
-        recent = [h for h in list(self.hist)[-SMOOTH_STEPS:] if not h["artifact"]] or [m]   # a clench is not "focus"
-        sm = {k: float(np.mean([h[k] for h in recent])) for k in self.KEYS}
-        if not artifact and m["signal"] < 50 and s.seconds_since_clench() > 2:
+        recent = [h for h in list(self.hist)[-SMOOTH_STEPS:] if not h["skip"]]   # a clench is not "focus"
+        if recent:
+            self.sm = {k: float(np.mean([h[k] for h in recent])) for k in self.KEYS}
+        sm = self.sm or {k: m[k] for k in self.KEYS}
+        if not m["skip"] and m["signal"] < 50 and s.seconds_since_clench() > 2:
             for k in self.KEYS:
                 self.base[k].append(sm[k])
         self._classify(m, sm, now, artifact)
@@ -178,15 +205,17 @@ class Analyzer:
                    else "learning this session's normal: needs a few more quiet seconds")
         else:
             zs = {k: self.z(k, sm[k]) for k in self.KEYS}
-            if zs["Alpha"] > 1.5 and sm["Alpha"] > 0.25:
-                new, why = "eyes closed", (f"alpha is {sm['Alpha'] * 100:.0f}% of the signal, far above "
-                                           f"this session's normal ({zs['Alpha']:+.1f} SD)")
+            if zs["alpha"] > 1.5 and sm["alpha"] > EYES_CLOSED_ALPHA:
+                new, why = "eyes closed", (f"alpha is {sm['alpha'] * 100:.0f}% of the 4-25 Hz signal, far above "
+                                           f"this session's normal ({zs['alpha']:+.1f} SD)")
             elif zs["drowsy"] > 1.0:
-                new, why = "drowsy", f"slow waves (theta, delta) up against alpha and beta ({zs['drowsy']:+.1f} SD)"
+                new, why = "drowsy", (f"theta up against alpha and beta ({zs['drowsy']:+.1f} SD), "
+                                      "blinks left out")
+            elif zs["tension"] > 1.2:                 # before "focused": muscle also spills into beta
+                new, why = "tense", (f"the signal is rougher than this session's normal ({zs['tension']:+.1f} SD): "
+                                     "forehead or jaw muscle")
             elif zs["engage"] > 0.8:
                 new, why = "focused", f"beta up against alpha and theta ({zs['engage']:+.1f} SD)"
-            elif zs["tension"] > 1.2:
-                new, why = "tense", f"beta and gamma high ({zs['tension']:+.1f} SD): often forehead or jaw muscle"
             elif zs["relax"] > 0.8:
                 new, why = "relaxed", f"alpha up against beta ({zs['relax']:+.1f} SD)"
             else:
@@ -264,8 +293,9 @@ def main():
     nodata = ax_raw.text(0.5, 0.5, "", ha="center", va="center", fontsize=13, color=GREY, transform=ax_raw.transAxes)
     marker_lines = []
 
-    band_lines = [ax_bands.plot([], [], color=c, lw=1.8, label=name)[0] for (name, _, _), c in zip(BAND_DEFS, BAND_COLORS)]
-    ax_bands.set_title(f"Brainwave bands, last {BANDS_S} s", loc="left")
+    band_lines = [ax_bands.plot([], [], color=c, lw=1.8, label=BAND_LABELS.get(name, name))[0]
+                  for (name, _, _), c in zip(BAND_DEFS, BAND_COLORS)]
+    ax_bands.set_title(f"Frequency bands, last {BANDS_S} s", loc="left")
     ax_bands.set_xlim(-BANDS_S, 0)
     ax_bands.set_xlabel("seconds ago")
     ax_bands.set_ylabel("share of the signal")
@@ -278,9 +308,10 @@ def main():
     state_txt = ax_txt.text(0.02, 0.955, "", fontsize=24, weight="bold", **kw)
     why_txt = ax_txt.text(0.02, 0.875, "", fontsize=10, color=GREY, **kw)
     info_txt = ax_txt.text(0.02, 0.72, "", fontsize=10.5, family="monospace", **kw)
-    ax_txt.text(0.02, 0.0, "One forehead channel. States compare the bands with this\n"
-                           "session only, not with you on other days. Try closing\n"
-                           "your eyes for 10 s and watch alpha rise.",
+    ax_txt.text(0.02, 0.0, "One forehead channel. Delta here is mostly eye movement\n"
+                           "and blinks, not sleep; gamma is mostly muscle. The state\n"
+                           "uses theta, alpha and beta only, compared with this\n"
+                           "session. Try closing your eyes for 10 s: alpha rises.",
                 fontsize=8.5, color=GREY, transform=ax_txt.transAxes, ha="left", va="bottom")
 
     try:
@@ -339,7 +370,7 @@ def main():
                     vals = rolling([h[name] for h in hist])
                     band_lines[i].set_data(ago[len(ago) - len(vals):], vals)
                     top = max(top, float(vals.max()) if len(vals) else 0)
-                    legend.get_texts()[i].set_text(f"{name} {m[name] * 100:.0f}%")
+                    legend.get_texts()[i].set_text(f"{BAND_LABELS.get(name, name)} {m[name] * 100:.0f}%")
                 ax_bands.set_ylim(0, min(1.0, top * 1.25))
 
                 st = an.state
@@ -348,12 +379,11 @@ def main():
                 why_txt.set_text(textwrap.fill(an.why, 48))
                 sig = m["signal"]
                 sig_word = "good" if sig == 0 else f"ok ({sig}/200)" if sig < 50 else f"POOR ({sig}/200)"
-                dominant = max(BAND_DEFS, key=lambda b: m[b[0]])[0]
                 elapsed = int(now - an.t0)
                 di = stream.device_info
                 info_txt.set_text("\n".join([
                     f"Signal       {sig_word}",
-                    f"Strongest    {dominant}",
+                    f"Strongest    {m['strongest']}   of theta/alpha/beta",
                     f"Alpha/beta   {m['relax']:5.2f}   calm when high",
                     f"Engagement   {m['engage']:5.2f}   beta/(alpha+theta)",
                     "",

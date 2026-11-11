@@ -20,8 +20,11 @@ Design (reworked 2026-11-11, after reports/Forehead EEG focus literature.md)
       exponent, offset          1/f slope and level of the spectrum (8 s window)
       theta, alpha, beta        rhythm above that 1/f line in each band (8 s window)
       engage                    beta / (alpha + theta), the NASA engagement index (8 s window)
-      mobility, complexity      Hjorth parameters of the 3-25 Hz signal (2 s window)
-      muscle                    roughness of the raw signal: forehead / jaw tension (2 s window)
+      mobility, complexity      Hjorth parameters of the 3-25 Hz signal (newest blink-free 2 s)
+      muscle                    roughness of the raw signal: forehead / jaw tension (last 2 s, blinks left out)
+    A blink does not cost the second (since 2026-11-11, features v3): its samples are cut out of every feature.
+    Dropping each second within 2 s of a blink lost about half the data at a resting blink rate, and more of
+    it exactly when the mind wanders, because people blink more then.
     The band's own attention / meditation numbers and its 8 band powers are no longer model inputs: they are
     NeuroSky's unpublished transforms of the same signal, and leaving them out cost nothing on Ben's data.
   * extract_row() is the ONLY feature code: live apps, collect and training all call it
@@ -50,8 +53,9 @@ from datetime import datetime
 
 import numpy as np
 
-from .stream import FS, XM20Stream
-from .features import (FAST_S, SLOW_S, P2P_MAX, spectrum, hjorth, muscle, p2p_max, slow_spectrum, aperiodic,
+from .stream import FS, BLINK_SPAN, XM20Stream
+from .features import (FAST_S, SLOW_S, P2P_MAX, hjorth, muscle, p2p_max, window_spectra, log_average, clean_mask,
+                       aperiodic,
                        periodic, engage)
 from .profile import current_user, SHARED, is_shared, slug as _profile_slug
 from .paths import FOCUS_DATA_DIR as DATA_DIR, MODEL_DIR
@@ -82,7 +86,7 @@ def level_index(p):
 
 
 # ---------------------------------------------------------------- features (training == live)
-FEATURE_VERSION = 2
+FEATURE_VERSION = 3      # 3: blinks are cut out of the features instead of dropping the seconds around them
 MODEL_FEATURES = ["exponent", "offset", "theta", "alpha", "beta", "engage", "mobility", "complexity", "muscle"]
 # lapse: a typing second spent in a pause (set by collect); keys: key presses in that second, typing blocks only.
 # block_t0: when the row's block started (the slow window does not reach back past it). fv: FEATURE_VERSION.
@@ -90,8 +94,8 @@ ROW_FIELDS = (["t", "session", "block", "block_t0", "label", "task", "sec_in_blo
                "keys", "signal", "p2p", "lf", "clench", "blink", "blink_rate", "slow_clean", "attention",
                "meditation", "fv"] + MODEL_FEATURES)
 LABEL_FIELDS = ("session", "block", "block_t0", "label", "task", "sec_in_block", "warmup", "lapse", "keys")
-BLINK_SPAN = 0.3        # a blink spoils about this much signal on each side of its detection
 CLENCH_SPAN = 0.25
+SLOW_CLEAN_MIN = 2      # fewer blink-free 2 s spectra than this in the slow window: the second is an artifact
 FAST_N, SLOW_N = int(FAST_S * FS), int(SLOW_S * FS)
 
 
@@ -115,21 +119,28 @@ def extract_row(stream, now=None, since=None):
     v = np.array([x for _, x in tail], dtype=float)
     fast = v[-FAST_N:]
 
-    blinks = [b for b in stream.blink_times if now - SLOW_S - 1 < b <= now]
-    clenches = [c for c in stream.clench_times if now - SLOW_S - 1 < c <= now]
-    bad = [(b - BLINK_SPAN, b + BLINK_SPAN) for b in blinks] + [(c - 0.15, c + 0.1) for c in clenches]
-    fs, P, n_clean = slow_spectrum(ts, v, bad)
+    blinks = [b for b in list(stream.blink_times) if now - SLOW_S - 1 < b <= now]
+    clenches = [c for c in list(stream.clench_times) if now - SLOW_S - 1 < c <= now]
+    bad = stream.bad_intervals(now, SLOW_S + 1)
+    fs, clean, every = window_spectra(ts, v, bad)
+    n_clean = len(clean)
+    P = log_average(clean or every)
     exponent, offset = aperiodic(fs, P)
-    mobility, complexity = hjorth(*spectrum(fast))
+    # the fast features come from the newest 2 s that miss every blink: the last 2 s when they are clean,
+    # otherwise the most recent stretch between blinks (at most a few seconds old)
+    mobility, complexity = hjorth(fs, clean[0] if clean else every[0])
     latest = stream.latest
     row = {"t": now, "exponent": exponent, "offset": offset, **periodic(fs, P, exponent, offset),
-           "engage": engage(fs, P), "mobility": mobility, "complexity": complexity, "muscle": muscle(fast)}
-    # artifact flags cover the whole 2 s window (plus the blink's own width), not just its last second
-    row["blink"] = int(any(now - b < FAST_S + BLINK_SPAN for b in blinks))
+           "engage": engage(fs, P), "mobility": mobility, "complexity": complexity,
+           "muscle": muscle(fast, clean_mask(ts[-len(fast):], bad))}
+    # the flags cover the whole 2 s window (plus the blink's own width), not just its last second
+    row["blink"] = int(any(now - b < FAST_S + BLINK_SPAN for b in blinks))    # logged; no longer an artifact
     row["clench"] = int(any(now - c < FAST_S + CLENCH_SPAN for c in clenches))
     row["p2p"] = p2p_max(fast)
     row["signal"] = int(latest.get("poorSignal", 200))
-    row["artifact"] = int(row["p2p"] > P2P_MAX or row["clench"] or row["blink"] or row["signal"] >= 25)
+    # A blink does not spoil the second any more: its samples are cut out above. The second is only lost when
+    # blinks and clenches leave fewer than SLOW_CLEAN_MIN clean spectra in the whole slow window.
+    row["artifact"] = int(row["p2p"] > P2P_MAX or row["clench"] or row["signal"] >= 25 or n_clean < SLOW_CLEAN_MIN)
     row["lf"] = float(fast[-FS:].std())                       # adapt's dead-electrode check
     row["blink_rate"] = sum(1 for b in stream.blink_times if now - 60 < b <= now)   # per minute; logged, not a feature
     row["slow_clean"] = n_clean

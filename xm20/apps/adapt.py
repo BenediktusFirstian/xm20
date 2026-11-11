@@ -17,7 +17,7 @@ Where the focus number comes from
   The same per-second estimate the focus app and the drone use, from the person's own data
   (xm20.focus_model.FocusClassifier): their focus model from `xm20.py collect` when it is usable, otherwise the
   shared 'user' model, otherwise the band's attention score. Each second the last seconds of EEG become one
-  feature row (extract_row); seconds with a clench, blink, big movement, poor contact or a flat line are INVALID
+  feature row (extract_row); seconds with a clench, big movement, poor contact or a flat line are INVALID
   and never move the estimate, and so is every second of a minute with fewer than 20 clean seconds. The focus model z-scores features against a running average of
   this session's valid seconds; that average is frozen while the room is in a changed environment.
 

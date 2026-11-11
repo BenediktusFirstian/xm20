@@ -32,6 +32,7 @@ NUS_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 FS = 256
 BANDS = ["delta", "theta", "lowAlpha", "highAlpha", "lowBeta", "highBeta", "lowGamma", "midGamma"]
+BLINK_SPAN = 0.3            # a blink spoils about this much signal on each side of its detection
 
 
 class ThinkGear:
@@ -142,6 +143,12 @@ class XM20Stream:
 
     def seconds_since_clench(self):
         return time.time() - self.last_clench
+
+    def bad_intervals(self, now, back):
+        """(start, end) of every blink and clench detected in the last `back` seconds: the stretches of signal
+        that no EEG spectrum should include. The focus features and the viewer both cut around these."""
+        return ([(b - BLINK_SPAN, b + BLINK_SPAN) for b in list(self.blink_times) if now - back < b <= now]
+                + [(c - 0.15, c + 0.1) for c in list(self.clench_times) if now - back < c <= now])
 
     def quiet_levels(self):
         """(median quiet roughness, median quiet amplitude) learned so far, or (None, None)."""

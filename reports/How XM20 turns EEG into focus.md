@@ -2,7 +2,7 @@
 
 From the voltage on your forehead to "FOCUSED" or "DISTRACTED" on screen: how the band's data is collected, what the
 Fourier transform does with it, what the brainwave bands mean, and the two different ways the toolkit turns them into
-states. Companion to [Forehead EEG focus literature](Forehead%20EEG%20focus%20literature.md), which covers what
+states. Companion to [Forehead EEG focus literature](<Forehead%20EEG%20focus%20literature.md>), which covers what
 published research says about each step.
 
 ```
@@ -69,7 +69,8 @@ Fourier transform answers one question: how much of each frequency is in this st
 5. **Square the size of each value** to get power, the strength of that frequency. Power goes with amplitude squared,
    so a wave twice as tall counts four times as much.
 6. **The viewer then adds up the power in each band and divides by the total from 1 to 45 Hz.** These are the relative
-   band shares. The focus apps take a different route from the same spectrum (section 4).
+   band shares, which it draws. Its predicted state and the focus apps take a different route from the same kind of
+   spectrum (sections 3 and 4).
 
 Shares are used instead of absolute power because the units aren't calibrated and contact pressure changes the overall
 loudness from minute to minute. A share ("alpha is 30% of the signal") survives that; an absolute number doesn't.
@@ -81,21 +82,21 @@ The viewer redoes this every 0.25 s on a sliding 2 s window. The focus models do
 Take two idealised 2 s signals, each built from four pure waves, and ignore noise and the window's small effect. Since
 power goes with amplitude squared:
 
-| | Delta (2 Hz) | Theta (6 Hz) | Alpha (10 Hz) | Beta (20 Hz) |
-|---|---|---|---|---|
-| Relaxed: amplitudes | 10 | 10 | 25 | 12 |
-| Relaxed: power (amplitude²) | 100 | 100 | 625 | 144 |
-| Relaxed: share of total 969 | 10% | 10% | 65% | 15% |
-| Focused: amplitudes | 10 | 10 | 10 | 24 |
-| Focused: power | 100 | 100 | 100 | 576 |
-| Focused: share of total 876 | 11% | 11% | 11% | 66% |
+|                              | Delta (2 Hz) | Theta (6 Hz) | Alpha (10 Hz) | Beta (20 Hz) |
+| ---------------------------- | ------------ | ------------ | ------------- | ------------ |
+| Relaxed: amplitudes          | 10           | 10           | 25            | 12           |
+| Relaxed: power (amplitude²) | 100          | 100          | 625           | 144          |
+| Relaxed: share of total 969  | 10%          | 10%          | 65%           | 15%          |
+| Focused: amplitudes          | 10           | 10           | 10            | 24           |
+| Focused: power               | 100          | 100          | 100           | 576          |
+| Focused: share of total 876  | 11%          | 11%          | 11%           | 66%          |
 
 The ratios from section 3 then come out as:
 
-| | engage β/(α+θ) | relax α/β | drowsy (θ+δ)/(α+β) |
-|---|---|---|---|
-| Relaxed | 0.20 | 4.3 | 0.26 |
-| Focused | 2.9 | 0.17 | 0.30 |
+|         | engage β/(α+θ) | relax α/β | drowsy θ/(α+β) |
+| ------- | ----------------- | ----------- | ----------------- |
+| Relaxed | 0.20              | 4.3         | 0.13              |
+| Focused | 2.9               | 0.17        | 0.15              |
 
 Moving power from alpha into beta multiplies `engage` by about 15 and divides `relax` by about 25. The simulated band
 (`--sim`) produces exactly this contrast: its "focus" state lowers the 10 Hz wave and raises the 20 Hz one. Real EEG
@@ -104,22 +105,27 @@ values.
 
 ## 3. The waves
 
-| Band | Range | Usually linked with | Caveat at a forehead electrode |
-|---|---|---|---|
-| Delta | 1–4 Hz | Deep sleep | Mostly eye movements and blinks |
-| Theta | 4–8 Hz | Drowsiness, mind-wandering, some memory work | Also picks up slow eye movements |
-| Alpha | 8–13 Hz | Relaxed wakefulness, eyes closed, "idling" | Strongest at the back of the head and weak at the forehead; some people show almost none there |
-| Beta | 13–30 Hz | Active thinking, alertness, concentration | Its upper part overlaps forehead and jaw muscle |
-| Gamma | 30–45 Hz | Fast processing | At the forehead this is mostly muscle, not brain |
+| Band  | Range     | Usually linked with                          | Caveat at a forehead electrode                                                                 |
+| ----- | --------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Delta | 1–4 Hz   | Deep sleep                                   | Mostly eye movements and blinks                                                                |
+| Theta | 4–8 Hz   | Drowsiness, mind-wandering, some memory work | Also picks up slow eye movements                                                               |
+| Alpha | 8–13 Hz  | Relaxed wakefulness, eyes closed, "idling"   | Strongest at the back of the head and weak at the forehead; some people show almost none there |
+| Beta  | 13–30 Hz | Active thinking, alertness, concentration    | Its upper part overlaps forehead and jaw muscle                                                |
+| Gamma | 30–45 Hz | Fast processing                              | At the forehead this is mostly muscle, not brain                                               |
 
 The viewer combines the bands into ratios (`Analyzer.step()` in [xm20/apps/viewer.py](../xm20/apps/viewer.py)),
 because a ratio shows which way the balance tips:
 
 - **`engage` = β/(α+θ):** the "engagement index" from NASA's 1990s adaptive-automation work (Pope et al. 1995). It
-  rises when fast activity outweighs slow and idle activity.
+  rises when fast activity outweighs slow and idle activity. Beta stops at 25 Hz, as in the focus features.
 - **`relax` = α/β:** rises when calm, idle alpha outweighs beta.
-- **`drowsy` = (θ+δ)/(α+β):** rises when slow waves take over.
-- **`tension` = (β+γ)/(α+θ):** at the forehead, mostly a muscle meter.
+- **`drowsy` = θ/(α+β):** rises when theta takes over. Delta is no longer in it: at the forehead delta is mostly
+  eye movement, so with delta included a single blink multiplied this ratio many times over.
+- **`tension`:** the roughness of the raw signal (the focus model's `muscle` feature), no longer (β+γ)/(α+θ).
+
+These ratios come from the last 8 s with blinks and clenches cut out (the focus model's slow spectrum). The band
+graph still shows the plain last 2 s, eyes and muscle included, with delta labelled "eyes" and gamma (25–45 Hz)
+labelled "muscle".
 
 ## 4. From waves to states: two different paths
 
@@ -133,17 +139,17 @@ Code: `Analyzer` in [xm20/apps/viewer.py](../xm20/apps/viewer.py)
 The viewer uses no person's data. It compares you only with yourself, earlier in the same session.
 
 1. **Smooth:** every 0.25 s it computes the shares and ratios, then averages the last ~3 s, leaving out clench and
-   big-movement moments.
+   big-movement moments and moments where blinking left fewer than two clean spectra.
 2. **Learn "normal":** from quiet moments (good contact, no clench) over the last 3 minutes. This is why the first 30 s
    say "settling in".
 3. **Z-score:** for each ratio, how many standard deviations it sits above this session's normal.
 4. **Walk a ladder; the first rule that matches wins:**
    - contact bad → **no skin contact** or **poor contact**
    - clench or big movement → **movement / muscle**
-   - alpha far above normal (+1.5 SD) and over 25% of the signal → **eyes closed**
+   - alpha far above normal (+1.5 SD) and over 40% of the theta + alpha + beta power → **eyes closed**
    - `drowsy` above +1.0 SD → **drowsy**
+   - `tension` above +1.2 SD → **tense** (checked before "focused", because muscle also spills into beta)
    - `engage` above +0.8 SD → **focused**
-   - `tension` above +1.2 SD → **tense**
    - `relax` above +0.8 SD → **relaxed**
    - otherwise → **neutral**
 5. **Hold:** a new state must last 2 s before it shows. Contact and artifact states show at once.
@@ -161,7 +167,9 @@ the default settings.
 of the EEG features, following the caveats in the table above, and measure muscle once, on purpose. Every second,
 `extract_row` makes nine numbers (code in [xm20/features.py](../xm20/features.py)):
 
-- **From the last 8 s,** as the median of the 2 s spectra taken every 0.5 s that miss every detected blink and clench:
+- **From the last 8 s,** as the log-average of the 2 s spectra taken every 0.5 s that miss every detected blink and
+  clench (a log-average, not a median, because a median's level shifts with how many spectra went into it, and
+  that number follows the blink rate):
   - `exponent` and `offset`: an EEG spectrum falls off roughly as 1/f, a straight line on log-log axes. A robust line
     fit over 3–25 Hz, with the alpha range left out, gives its slope and level. A steeper slope goes with lower
     arousal, and the old theta/beta ratio turned out to be mostly a stand-in for this slope.
@@ -170,12 +178,14 @@ of the EEG features, following the caveats in the table above, and measure muscl
   - `engage`: β/(α+θ) as above, with beta capped at 25 Hz.
 - **From the last 2 s:**
   - `mobility` and `complexity` (Hjorth parameters) of the 3–25 Hz signal: roughly its typical frequency, and how far
-    it is from a single clean wave.
-  - `muscle`: the roughness of the raw signal, the forehead and jaw tension.
+    it is from a single clean wave. When a blink falls in the last 2 s, they come from the newest 2 s that miss it.
+  - `muscle`: the roughness of the raw signal, the forehead and jaw tension, with the blink's own samples left out.
 
 The band's own attention and meditation scores are still read, for logs and as the last fallback, but no longer go
-into the model. A second is an artifact when a blink, a clench, a big swing or poor contact falls anywhere in its
-2 s window. The same function produces training rows in `collect` and live rows in the apps, so the model always sees
+into the model. A second is an artifact when a clench, a big swing or poor contact falls anywhere in its 2 s
+window, or when blinks leave fewer than two clean spectra in the 8 s. A blink by itself no longer costs the second
+(features v3): its samples are cut out instead. The old rule dropped about half the seconds at a resting blink
+rate, and more of them when the mind wanders, because people blink more then. The same function produces training rows in `collect` and live rows in the apps, so the model always sees
 numbers made the same way, and `collect` also saves the raw EEG, so when the features change again, training replays
 the raw signal through the new code instead of needing the sessions collected again.
 
@@ -200,17 +210,17 @@ There is no separate baseline step any more: the session z-scoring does the job 
 
 **Smoothing.** Each new second contributes 35% and the running value 65% (an exponential moving average), so the
 display answers in 2–4 s instead of jumping, on top of the 8 s window of the slow features. Seconds flagged as clench,
-blink, big movement or poor contact are skipped; the last value holds. When fewer than 20 of the last 60 seconds were
+big movement or poor contact are skipped; the last value holds. When fewer than 20 of the last 60 seconds were
 clean, the level becomes "unknown" (the focus app says "Too noisy") rather than a guess from the few seconds left.
 
 **Levels.**
 
-| Level | Smoothed probability |
-|---|---|
-| Deep focus | 0.75 and above |
-| Focused | 0.50–0.75 |
-| Distracted | 0.25–0.50 |
-| Much distracted | below 0.25 |
+| Level           | Smoothed probability |
+| --------------- | -------------------- |
+| Deep focus      | 0.75 and above       |
+| Focused         | 0.50–0.75           |
+| Distracted      | 0.25–0.50           |
+| Much distracted | below 0.25           |
 
 The thresholds sit 0.05 below the original 0.30 / 0.55 / 0.80 (`LENIENCY`), so a borderline second counts as the
 better level. To cross a threshold the value must clear it by 0.04 (hysteresis). A higher level must hold 2 s before it
@@ -232,4 +242,6 @@ The 2026-11-11 rework took these items from that report's roadmap: the artifact 
 muscle is one explicit feature and gamma and `tension` are gone (A6), the band's eSense values are no longer model
 inputs (A7), the 1/f slope and Hjorth parameters are in (B10), and validation lost its self-scoring grid search and
 ungrouped calibration and holds out whole sessions once there are two (most of A2; the block-label permutation test
-is still to do). Blink correction instead of rejection (A5) and the within-task label (B1) are not done.
+is still to do). Later the same day blinks stopped costing whole seconds (A5, done by cutting
+the blink out of the spectra rather than by wavelet correction), and the viewer's states stopped using delta and
+gamma. The within-task label (B1) is not done.

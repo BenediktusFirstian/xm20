@@ -86,22 +86,61 @@ class Features(unittest.TestCase):
         self.assertLess(n_some, n_all)
         self.assertGreater(n_some, 0)
 
+    def test_muscle_leaves_masked_samples_out(self):
+        ts = np.arange(2 * FS) / FS
+        quiet = np.random.default_rng(0).normal(0, 10, len(ts))
+        bump = quiet + 450 * np.where((ts >= 1.0) & (ts < 1.3), np.sin(math.pi * (ts - 1.0) / 0.3), 0)
+        keep = ft.clean_mask(ts, [(0.9, 1.4)])
+        self.assertFalse(keep[int(1.1 * FS)])
+        self.assertTrue(keep[int(0.5 * FS)])
+        self.assertAlmostEqual(ft.muscle(bump, keep), ft.muscle(quiet, keep), places=9)
+        self.assertGreater(ft.muscle(bump), ft.muscle(bump, keep))     # unmasked, the bump's slopes add roughness
+
 
 class ExtractRow(unittest.TestCase):
-    def test_a_blink_anywhere_in_the_2s_window_marks_the_second(self):
-        rng = random.Random(0)
-        samples = fake_eeg(rng, 20, lambda t: False, 1000.0, blinks=[1015.0])
+    def rows(self, blinks, times, seconds=24):
+        """extract_row at each time, from the same noise with or without blinks."""
+        samples = fake_eeg(random.Random(0), seconds, lambda t: False, 1000.0, blinks=blinks)
         s = XM20Stream(sim=True)
         s.latest.update(poorSignal=0, attention=50, meditation=50)
         feed.i = 0
-        feed(s, samples, 1016.5)
+        out = []
+        for t in times:
+            feed(s, samples, t)
+            out.append(fm.extract_row(s, t))
+        return out, s
+
+    def test_a_blink_is_cut_out_instead_of_costing_the_second(self):
+        (row,), s = self.rows([1015.0], [1016.5])       # the blink sits inside the last 2 s
         self.assertTrue(s.blink_times, "the stream's detector should have caught the blink")
-        row = fm.extract_row(s, 1016.5)                 # blink ~1.4 s ago: the old 1 s check let this through
-        self.assertEqual(row["blink"], 1)
-        self.assertEqual(row["artifact"], 1)
+        self.assertEqual(row["blink"], 1)               # still logged
+        self.assertEqual(row["artifact"], 0)            # but the second is kept
         self.assertEqual(row["fv"], fm.FEATURE_VERSION)
-        feed(s, samples, 1019.9)
-        self.assertEqual(fm.extract_row(s, 1019.9)["artifact"], 0)    # 4.9 s later the window is clean
+        (clean,), _ = self.rows([], [1016.5])           # the same signal with no blink in it
+        for k in fm.MODEL_FEATURES:
+            self.assertAlmostEqual(row[k], clean[k], delta=0.25 * abs(clean[k]) + 0.1, msg=k)
+        self.assertAlmostEqual(row["muscle"], clean["muscle"], delta=0.02)   # the blink's sides are not muscle
+
+    def test_without_blinks_the_fast_features_are_the_last_2s(self):
+        (row,), s = self.rows([], [1016.5])
+        v = np.array([x for _, x in list(s.raw)[-2 * FS:]], dtype=float)
+        mobility, complexity = ft.hjorth(*ft.spectrum(v))
+        self.assertAlmostEqual(row["mobility"], mobility, places=9)
+        self.assertAlmostEqual(row["complexity"], complexity, places=9)
+        self.assertAlmostEqual(row["muscle"], ft.muscle(v), places=9)
+
+    def test_constant_blinking_still_marks_the_second(self):
+        blinks = [1008.0 + 1.5 * i for i in range(10)]   # one every 1.5 s: no clean 2 s stretch anywhere
+        (row,), _ = self.rows(blinks, [1021.0])
+        self.assertLess(row["slow_clean"], fm.SLOW_CLEAN_MIN)
+        self.assertEqual(row["artifact"], 1)
+
+    def test_resting_blink_rate_keeps_most_seconds(self):
+        blinks = [1003.0 + 3.5 * i for i in range(6)]    # about 17 a minute
+        rows, s = self.rows(blinks, [1010.0 + i for i in range(13)])
+        self.assertGreaterEqual(len(s.blink_times), 5)
+        kept = sum(1 for r in rows if not r["artifact"])
+        self.assertGreaterEqual(kept, 11)                # the old rule (any blink in the 2 s window) kept about half
 
     def test_since_keeps_the_slow_window_inside_the_block(self):
         rng = random.Random(1)

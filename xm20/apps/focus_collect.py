@@ -37,7 +37,7 @@ One feature row per second (the same extract_row the live apps use) goes to
 data/focus/<user>/<timestamp>.csv with its label, and the session's raw EEG and band readings to
 <timestamp>.raw.npz next to it, so the features can be recomputed when they change. A row's slow
 (8 s) features never reach back past the start of its block. The first 3 s of each block, any
-second whose 2 s window holds a clench, blink, big movement or poor contact, and any typing second
+second whose 2 s window holds a clench, big movement or poor contact, and any typing second
 spent in a pause (the "lapse" column) are flagged so training skips them.
 At the end the model is retrained on ALL of this user's sessions and the report is shown.
 """

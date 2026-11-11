@@ -47,7 +47,7 @@ the second session on, the score it reports is "trained on the other days, teste
 |---|---|
 | `python xm20.py collect` | The calibration: your name (it becomes the current user), then alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. The session's raw EEG is saved next to its rows, so the features can be recomputed when they change. The start screen picks 2 to 8 blocks (default 8, about 5 min) and shows what that name already has; every session adds to the same person's earlier ones and the model retrains on all of them (before / after accuracy shown). A first session needs 4+ blocks to train. FOCUS blocks take turns between letter counting and a typing test (accuracy, net speed and pauses; seconds spent in a pause are left out of training). Options: `--blocks 6` (pre-select, total), `--block-s 45`, `--task letters` / `typing` / `subtract` (one focus task only). |
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). Logs to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
-| `python xm20.py viewer` | Two live graphs, the raw EEG and the brainwave bands (delta to gamma, share of the signal over the last minute), plus an info panel with a **predicted state** worked out from the raw EEG alone, and the reason for it. No user, profile or model, and nothing saved unless `--log` (raw CSV appends to `data/raw/`). `--seconds N` auto-stops. |
+| `python xm20.py viewer` | Two live graphs, the raw EEG and the frequency bands (delta to gamma, share of the signal over the last minute; delta is labelled "eyes" and gamma "muscle", because at the forehead that is mostly what they are), plus an info panel with a **predicted state** worked out from the raw EEG alone, and the reason for it. The state uses theta, alpha and beta only, with blinks cut out, and the signal's roughness for "tense". No user, profile or model, and nothing saved unless `--log` (raw CSV appends to `data/raw/`). `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
 | `python xm20.py drone` | Focus Drone, a viewer: the drone flies on by itself and its height follows your live focus, with the last minute drawn as a trail behind it. `U` change person, `K` keyboard demo, `P` pause. |
 | `python xm20.py adapt` | Adaptive focus environment: reacts only to sustained focus changes (60 s smoothing, hysteresis, 3 min dwell, 10 min cooldown, max 3 changes/hour). On sustained low focus the **screen warms** from 6500 K to 4500 K over 90 s (Windows gamma ramp, never below 3400 K) and the **sound** crossfades over 20 s from brown noise at 0.20 to pink noise at 0.25 (or a WAV in `sounds/`); recovery undoes both. Only the app's own volume, capped at 0.5. A small window shows the state with **Pause** (hold the room as it is) and **Quit**. Screen colours and sound are restored on Quit, Ctrl+C, closing the console, or a crash; after a hard kill the next start, or `--reset-screen`, restores them. Warns if Night Light or f.lux is on. Logged to `data/adapt.db`. `--user NAME`, `--sim`, `--seconds N`, `--no-sound`, `--no-screen`, `--no-window`, `--dry-run` (touch nothing), `--demo [FADE_S]` shows both environments in about 35 s, `--simulate-score [scenario]` runs scripted scenarios instantly. Tests: `python -m unittest discover tests`. |
@@ -94,13 +94,17 @@ and muscle gets one explicit feature instead of hiding in "beta" and "gamma":
 | `exponent`, `offset` | slope and level of the spectrum's 1/f background, fitted over 3-25 Hz without the alpha range. The old theta/beta ratio was mostly a stand-in for this slope | 8 s |
 | `theta`, `alpha`, `beta` | how far each band's power rises above that 1/f line: the rhythm, with the slope taken out | 8 s |
 | `engage` | beta / (alpha + theta), the NASA engagement index, beta capped at 25 Hz | 8 s |
-| `mobility`, `complexity` | Hjorth parameters of the 3-25 Hz signal: its typical frequency and how far it is from a pure wave | 2 s |
-| `muscle` | roughness of the raw signal: forehead and jaw tension | 2 s |
+| `mobility`, `complexity` | Hjorth parameters of the 3-25 Hz signal: its typical frequency and how far it is from a pure wave | newest blink-free 2 s |
+| `muscle` | roughness of the raw signal: forehead and jaw tension | 2 s, blink samples left out |
 
-The 8 s numbers are the median of the 2 s spectra taken every 0.5 s that miss every detected blink and clench.
+The 8 s numbers are the log-average of the 2 s spectra taken every 0.5 s that miss every detected blink and
+clench. Blinks are cut out rather than waited out: a second near a blink still gets its features, from the
+signal around the blink. (Until features v3 every second within 2 s of a blink was dropped, which lost about
+half the data at a resting blink rate, and more of it when the mind wanders, because people blink more then.)
+A second counts as an artifact when a clench, a big swing or poor contact falls in its 2 s window, or when
+blinks leave fewer than two clean spectra in the whole 8 s.
 The band's own attention and meditation scores are still logged and still the last fallback, but they are no
-longer model inputs. A second counts as an artifact when a blink, a clench, a big swing or poor contact falls
-anywhere in its 2 s window. The blink rate over the last minute is logged too, but kept out of the model: the
+longer model inputs. The blink rate over the last minute is logged too, but kept out of the model: the
 letter task suppresses blinking, so it would separate the blocks by eye behaviour rather than by focus.
 
 `collect` records those rows during alternating blocks. FOCUS blocks take turns between two tasks, so
@@ -116,7 +120,7 @@ a block under 80% accuracy is off task as a whole. Only the scores and the keys 
 saved, never the text. RELAX blocks are breathing with a slowly pulsing dot. All of them keep the eyes on
 the dot, so the model mostly learns the mental difference, not eye movement. Typing does add finger
 movement and a little reading-ahead, which a forehead electrode can pick up. The first 3 s of each block,
-any second with a clench, blink, big movement or poor contact, and any typing second spent in a pause are
+any second with a clench, big movement or poor contact, and any typing second spent in a pause are
 excluded. A row's 8 s numbers never reach back past the start of its own block.
 
 First every feature is z-scored against the session it came from, because the same person's numbers shift
@@ -183,7 +187,7 @@ is the most annoying mistake this kind of system makes.
 | much distracted | below 25% |
 
 When fewer than 20 of the last 60 seconds were clean, the level is "unknown" (the focus app says "Too noisy")
-instead of a guess built from the few seconds between blinks.
+instead of a guess built from the few seconds left.
 
 ## Focus Drone
 
@@ -194,7 +198,7 @@ name"). The drone flies on by itself; concentrating raises it and relaxing lower
 - The coloured trail behind the drone is the last minute of focus, with a mark every 15 s. The left scale names the
   four levels; the top bar shows the current level, how long it has held, and the share of time in each level.
 - The estimate updates once a second and is smoothed, so the drone answers in two to four seconds, not instantly.
-- Clench, blink and poor-contact seconds hold the last value. The view stops while the band is disconnected or
+- Clench and poor-contact seconds hold the last value. The view stops while the band is disconnected or
   still waiting for its first estimate.
 - `U` changes person, `P` pauses, `K` switches to keyboard control with the arrow keys for demos without the band.
   With `--sim`, hold Space to make the simulated brain focus.
@@ -214,7 +218,7 @@ name"). The drone flies on by itself; concentrating raises it and relaxing lower
 - **Not connected**: band off, XNeuro still connected on the phone, or another XM20 app still open.
 - **Off skin / poor contact**: slide the band below the hairline, press for a few seconds, a damp forehead helps.
 - **Focus app says "Too noisy"**: fewer than 20 clean seconds in the last minute. Check the contact, keep the jaw
-  and forehead still; frequent blinking also counts.
+  and forehead still. Ordinary blinking no longer counts; blinking more than about once every 2 s still does.
 - **Report says the model will not be used**: the conditions did not differ enough. Do another `collect`
   session, keep the gaze on the dot, and keep the face still.
 - **Windows Bluetooth settings never show the band**: expected. The apps open a temporary BLE link instead of pairing.

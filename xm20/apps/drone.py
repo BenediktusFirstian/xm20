@@ -13,7 +13,7 @@ What you see
   every 15 s. The left scale names the four focus levels; the top bar shows the current level, how long it has
   held, and the share of time in each level since the session started.
   The estimate updates once a second and is smoothed, so the drone answers in two to four seconds.
-  Seconds with a clench, blink or poor contact hold the last estimate. The view stops while the band is
+  Seconds with a clench or poor contact hold the last estimate. The view stops while the band is
   disconnected or still waiting for its first estimate.
 
 Controls
