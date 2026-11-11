@@ -7,7 +7,7 @@ PROFILE_DIR = os.path.join(DATA_DIR, "profiles")        # baseline profiles, one
 FOCUS_DATA_DIR = os.path.join(DATA_DIR, "focus")        # labelled focus/relax sessions per user
 FOCUS_LOG_DIR = os.path.join(DATA_DIR, "focus_log")     # per-second live focus logs per user
 RAW_DIR = os.path.join(DATA_DIR, "raw")                 # raw EEG / esense CSV (viewer --log), scan logs
-MODEL_DIR = os.path.join(ROOT, "models")                # trained focus SVMs per user
+MODEL_DIR = os.path.join(ROOT, "models")                # trained focus models per user
 SOUNDS_DIR = os.path.join(ROOT, "sounds")               # optional user WAVs for adapt (e.g. sounds/rain.wav)
 
 

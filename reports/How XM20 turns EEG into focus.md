@@ -19,7 +19,7 @@ band shares (delta, theta, alpha, beta, gamma)  →  ratios (engage, relax, drow
    │
    ├──►  VIEWER: compare with this session's own normal → rule ladder → "focused", "relaxed", "drowsy", ...
    │
-   └──►  FOCUS / DRONE / ADAPT: ~25 features → your SVM (or baseline rule, or band attention)
+   └──►  FOCUS / DRONE / ADAPT: ~25 features → z-scored against this session → your model (or baseline rule, or band attention)
             → probability 0–1 → smoothing → deep focus / focused / distracted / much distracted
             → adapt only: 60 s average + 3 min rule → FOCUSED / NEUTRAL / LOW_FOCUS
 ```
@@ -170,10 +170,14 @@ the same way.
 
 **From features to a focus probability (0–1).** It uses the best source that person has (`pick_source()`):
 
-1. **Your SVM.** In `collect` you did FOCUS blocks, which take turns between letter counting and a typing-accuracy
-   test, and RELAX blocks of paced breathing. A support vector machine learned a boundary between the two clouds of
-   25-number rows. Live, it reports how far each second sits on the "focus task" side, as a probability. It is used only if it beat the band's own attention score in
-   validation.
+1. **Your focus model.** In `collect` you did FOCUS blocks, which take turns between letter counting and a
+   typing-accuracy test, and RELAX blocks of paced breathing. Each session's rows are first z-scored against that
+   session's own average, so a day-to-day shift in the signal is not mistaken for focus. An L1 logistic regression
+   then learned one weight per feature (most end up at zero); live, the weighted sum of a second's z-scored features
+   goes through an S-curve and comes out as a probability. Live z-scoring uses a running average of this session's
+   clean seconds (15 min time constant), so a state held for a long time slowly drifts towards the middle. It is
+   used only if it beat the band's own attention score in validation. Until 2026-11-11 this was an RBF support
+   vector machine; that version is kept for reading in [xm20/svm.py](../xm20/svm.py).
 2. **The shared "user" model,** pooled from everyone's `collect` sessions, when you have no usable model of your own.
 3. **Your baseline,** from `baseline`: this second compared with your eyes-open rest. More `engage` pushes the score up
    (weight 0.4), less `relax` pushes it up (weight 0.3), higher band attention pushes it up (weight 0.3); the weighted
@@ -202,7 +206,7 @@ FOCUSED), and a 3-minute rule before anything in the room changes.
 
 ## What "distracted" really means
 
-With an SVM, "distracted" literally means "this second looks more like my breathing blocks than my focus-task
+With this model, "distracted" literally means "this second looks more like my breathing blocks than my focus-task
 blocks". That is mostly a measure of mental effort and engagement, and at the forehead it is partly eye and face muscle
 activity too (the typing task adds finger movement and reading ahead), not a direct reading of attention. The
 literature report was written before collect gained the typing task, so it describes the focus blocks as letter

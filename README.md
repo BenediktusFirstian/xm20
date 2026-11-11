@@ -3,7 +3,7 @@
 Python tools for the **NGTeco x WAGAWAGA XM20** (ZKBrain *XMind20*): a Bluetooth headband with one dry
 forehead EEG electrode and open-ear speakers, launched by ZKTeco in October 2026. The band streams raw
 EEG over Bluetooth Low Energy with no pairing and no app required, so this repository talks to it directly:
-live dashboard, per-user calibration, a focused / unfocused SVM, a live focus-level display, and a
+live dashboard, per-user calibration, a focused / unfocused classifier, a live focus-level display, and a
 clench-controlled game.
 
 Everything runs on Windows, macOS or Linux with Python 3.11+. Nothing is sent anywhere; all data stays in `data/`.
@@ -31,7 +31,7 @@ python xm20.py baseline          # 1. ~1 min per person: name, contact check, ey
 ```
 
 ```bash
-python xm20.py collect           # 2. ~2.5 min: focus / relax blocks, then the SVM is trained and reported
+python xm20.py collect           # 2. ~2.5 min: focus / relax blocks, then the focus model is trained and reported
 ```
 
 ```bash
@@ -56,7 +56,7 @@ usually only becomes solid after two or three.
 | `python xm20.py drone` | Focus Drone, a viewer: the drone flies on by itself and its height follows your live focus, with the last minute drawn as a trail behind it. `U` change person, `K` keyboard demo, `P` pause. |
 | `python xm20.py adapt` | Adaptive focus environment: reacts only to sustained focus changes (60 s smoothing, hysteresis, 3 min dwell, 10 min cooldown, max 3 changes/hour). On sustained low focus the **screen warms** from 6500 K to 4500 K over 90 s (Windows gamma ramp, never below 3400 K) and the **sound** crossfades over 20 s from brown noise at 0.20 to pink noise at 0.25 (or a WAV in `sounds/`); recovery undoes both. Only the app's own volume, capped at 0.5. A small window shows the state with **Pause** (hold the room as it is) and **Quit**. Screen colours and sound are restored on Quit, Ctrl+C, closing the console, or a crash; after a hard kill the next start, or `--reset-screen`, restores them. Warns if Night Light or f.lux is on. Logged to `data/adapt.db`. `--user NAME`, `--sim`, `--seconds N`, `--no-sound`, `--no-screen`, `--no-window`, `--dry-run` (touch nothing), `--demo [FADE_S]` shows both environments in about 35 s, `--simulate-score [scenario]` runs scripted scenarios instantly. Tests: `python -m unittest discover tests`. |
 | `python xm20.py scan [ADDRESS]` | BLE scan, or dump a device's services and 30 s of raw bytes. |
-| `python xm20.py train [user]` | Retrain the focus SVM from saved sessions. |
+| `python xm20.py train [user]` | Retrain the focus model from saved sessions. |
 | `python xm20.py report [user]` | Print the saved model's report. |
 | `python xm20.py models` | List users with data and models. |
 
@@ -71,9 +71,10 @@ xm20/
                         clench / blink detection with adaptive thresholds, simulation mode
   features.py           2 s window -> relative band powers (delta..gamma) and derived indices
   profile.py            per-user baseline profiles (JSON) and the "current user" pointer
-  focus_model.py        the focus SVM: feature extraction (shared by training and live use),
-                        training with leave-blocks-out validation, FocusClassifier with smoothing,
-                        hysteresis and the four live levels
+  focus_model.py        the focus model: feature extraction (shared by training and live use),
+                        per-session re-centring, L1 logistic regression with leave-blocks-out
+                        validation, FocusClassifier with smoothing, hysteresis and the four live levels
+  svm.py                read-only copy of the old RBF-SVM focus model, kept for reading; nothing uses it
   ui.py                 colours, beep, connection status for the Tk apps
   soundscape.py         adapt's sound: seamless looping noise / WAV, equal-power crossfades, own volume only
   screen.py             adapt's screen warmth: gamma ramp per display, gradual fades, backup and guaranteed reset
@@ -83,7 +84,7 @@ launchers/              double-click .bat files (Windows)
 sounds/                 optional WAVs for adapt (e.g. rain.wav; set it as the low_focus sound in adapt's CONFIG)
 docs/DEVICE.md          what we know about the band: identity, UUIDs, packet format, unknown bytes
 data/                   generated, git-ignored: profiles, focus sessions, logs, raw captures
-models/                 generated, git-ignored: trained SVMs
+models/                 generated, git-ignored: trained focus models
 ```
 
 ## The focus model, briefly
@@ -102,10 +103,21 @@ mental difference, not eye movement. Typing does add finger movement and a littl
 forehead electrode can pick up. The first 3 s of each block and any second with a
 clench, blink, big movement or poor contact are excluded.
 
-The classifier is a support vector machine with an RBF kernel on standardised features, class-balanced.
+First every feature is z-scored against the session it came from, because the same person's numbers shift
+from one session to the next (contact, skin, time of day). In training that is each collect session's own
+mean and spread; live it is a running average of the current session's clean seconds, which starts from the
+training sessions' average and then follows this session slowly (15 min time constant). A state held for a
+long time therefore drifts towards the middle: the estimate is partly relative to your recent level. Adapt
+freezes that average while it has changed the room.
+
+The classifier is an L1-regularised logistic regression, class-balanced, with a fixed penalty (no search).
+It gives probabilities directly, and the L1 penalty switches off features that do not help; the report lists
+the weights it kept. It replaced an RBF support vector machine on 2026-11-11 after a comparison of eight
+classifiers; the SVM version is kept, unused, in `xm20/svm.py`. A model trained by the old SVM is ignored
+until `python xm20.py train` rebuilds it.
 It is validated leave-blocks-out: whole blocks are held out, never random windows, because neighbouring
 windows overlap. The report also shows what the band's built-in attention score reaches on its own, as
-the bar the SVM has to beat, and which features separated the classes. A model that fails to beat that
+the bar the model has to beat, and which features separated the classes. A model that fails to beat that
 bar is saved but not used; the apps fall back and say so.
 
 ### One person, one name
@@ -131,7 +143,7 @@ apps use it; a new name without data of its own falls back to it too.
 
 - **Shared baseline** (`data/profiles/user.json`): everyone's resting baselines averaged. Baselines with
   "no alpha response" are left out once a better one exists. Rebuilt after every `baseline`.
-- **Shared model** (`models/user_focus.*`): every person's `collect` sessions pooled into one SVM, rebuilt after
+- **Shared model** (`models/user_focus.*`): every person's `collect` sessions pooled into one model, rebuilt after
   every `collect` (or `python xm20.py train user`). It is validated **leave-one-person-out**: each person is held
   out in turn and scored by a model trained on everyone else, because the question is how it does on someone it has
   never seen. It is used only with 2+ people and when it beats the band's attention score.

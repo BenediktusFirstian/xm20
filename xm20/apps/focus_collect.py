@@ -1,5 +1,5 @@
 """
-xm20.py collect - collect labelled FOCUS / RELAX data and (re)train the user's SVM.
+xm20.py collect - collect labelled FOCUS / RELAX data and (re)train the user's focus model.
 
   python xm20.py collect                       # current user (set by the baseline app)
   python xm20.py collect --blocks 6 --block-s 30

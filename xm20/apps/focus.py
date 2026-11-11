@@ -185,7 +185,7 @@ class FocusApp(tk.Tk):
                  font=(FONT, 13)).pack(side="left", pady=(6, 0))
 
         info, own = self.clf.describe()
-        col = DIM if self.clf.source == "svm" else ORANGE if not own else FG
+        col = DIM if self.clf.source == "model" else ORANGE if not own else FG
         tk.Label(left, text=info, bg=BG, fg=col, font=(FONT, 10), anchor="w", justify="left",
                  wraplength=700).pack(anchor="w", pady=(2, 0))
 

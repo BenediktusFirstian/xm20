@@ -15,10 +15,11 @@ xm20.py adapt - Adaptive Focus Environment: gently adapts the room to a SUSTAINE
 
 Where the focus number comes from
   The same per-second estimate the focus app and the drone use, from the person's own data
-  (xm20.focus_model.FocusClassifier): their focus SVM from `xm20.py collect` when it is usable, otherwise their
+  (xm20.focus_model.FocusClassifier): their focus model from `xm20.py collect` when it is usable, otherwise their
   eyes-open baseline from `xm20.py baseline`, otherwise the band's attention score. Each second the last 2 s of
   EEG become one feature row (extract_row); seconds with a clench, blink, big movement, poor contact or a flat
-  line are INVALID and never move the estimate.
+  line are INVALID and never move the estimate. The focus model z-scores features against a running average of
+  this session's valid seconds; that average is frozen while the room is in a changed environment.
 
 What it reacts to (all numbers in CONFIG below)
   * smoothing  : exponential average of the per-second probability, time constant 60 s; invalid seconds skipped
@@ -576,8 +577,14 @@ class LiveSession:
             self.stream.sim_state = "focus" if int((now - self.t0) // self.args.sim_period) % 2 == 0 else "relax"
         _, _, connected, _ = connection_status(self.stream)
         row = extract_row(self.stream, now) if connected else None
-        raw = self.clf.predict_raw(row) if row else None
         valid = bool(row) and not row["artifact"] and row["lf"] >= cfg["flat_signal"]
+        if valid:
+            # the session re-centring learns from clean seconds, but not while the room is changed: it would
+            # slowly learn away the very lapse the change is answering
+            if self.clf.centring is not None:
+                self.clf.centring.frozen = env.env != DEFAULT_ENV
+            self.clf.observe(row)
+        raw = self.clf.predict_raw(row) if row else None
         self.raw, self.valid, self.has_row = raw, valid, bool(row)
         transitions, action = ad.step(now, raw if valid else None, valid)
         self.n_total += 1
