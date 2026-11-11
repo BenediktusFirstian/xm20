@@ -317,8 +317,11 @@ def main():
                 now = time.time()
 
                 raw = list(stream.raw)[-FS * RAW_S:]
-                ts = [t - now for t, _ in raw]
                 ys = [v for _, v in raw]
+                # Bluetooth delivers samples in bursts that share one arrival time, so plotting against
+                # arrival time stacks each burst into a vertical bar. Space them 1/FS apart instead,
+                # ending at the newest sample's arrival time so the blink/clench markers still line up.
+                ts = (raw[-1][0] - now) - np.arange(len(ys))[::-1] / FS
                 l_raw.set_data(ts, ys)
                 ax_raw.set_ylim(min(ys) - 20, max(ys) + 20)
                 for ml in marker_lines:
