@@ -430,6 +430,37 @@ def block_shuffle_chance(X, y, blocks, sessions, splits, n=CHANCE_SHUFFLES, seed
     return sorted(out)
 
 
+def balanced_accuracy(y, pred):
+    """Mean of the share right in each class present, so a lopsided test set cannot flatter the score."""
+    rec = [float((pred[y == c] == c).mean()) for c in (0, 1) if (y == c).any()]
+    return sum(rec) / len(rec)
+
+
+def task_transfer(X, y, tasks, pred, splits):
+    """Does the model know focus, or only the focus tasks it was shown? For each focus task in turn: on the same
+    folds as the main score, train on relax + the OTHER focus tasks and test on the held-out fold's relax + THIS
+    task, so the task is as new to the model as the session is. `pred` are the main score's out-of-fold predictions,
+    for the same rows with the task in training. {task: {trained_on, rows, acc, with_task}}, balanced accuracies;
+    empty with fewer than two focus tasks."""
+    names = sorted({t for t, c in zip(tasks.tolist(), y.tolist()) if c == 1 and t})
+    out = {}
+    if len(names) < 2:
+        return out
+    for held in names:
+        seen = [n for n in names if n != held]
+        got = np.full(len(y), -1)
+        for tr, te in splits:
+            tr = tr[(y[tr] == 0) | np.isin(tasks[tr], seen)]
+            te = te[(y[te] == 0) | (tasks[te] == held)]
+            if len(set(y[tr].tolist())) == 2 and len(te):
+                got[te] = make_pipeline_svm().fit(X[tr], y[tr]).predict(X[te])
+        m = got >= 0
+        if len(set(y[m].tolist())) == 2:
+            out[held] = {"trained_on": seen, "rows": int(m.sum()), "acc": balanced_accuracy(y[m], got[m]),
+                         "with_task": balanced_accuracy(y[m], pred[m])}
+    return out
+
+
 # ---------------------------------------------------------------- training
 def train(user):
     """Train one person's model from all of their sessions. "user" trains the shared model instead."""
@@ -494,6 +525,12 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
 
     att_acc = attention_bar(np.array([r.get("attention", 0) for r in clean], dtype=float), y, splits)
 
+    # two checks on WHAT was learned. Muscle is not a brain signal: the same test without it shows how much of the
+    # score is EEG. And a focus task held out of training shows whether the model knows focus or only the tasks.
+    brain = [i for i, k in enumerate(MODEL_FEATURES) if k != "muscle"]
+    no_muscle_acc = float((cross_val_predict(make_pipeline_svm(), X[:, brain], y, cv=splits) == y).mean())
+    transfer = task_transfer(X, y, np.array([r.get("task") or "" for r in clean]), pred, splits)
+
     # which features separate the classes within a session (Cohen's d, + means higher when focused)
     d = {}
     for i, k in enumerate(MODEL_FEATURES):
@@ -513,7 +550,7 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
         "feature_version": FEATURE_VERSION, "n_sessions": len(per_session), "n_blocks": len(uniq),
         "n_rows": len(rows), "n_clean": len(clean), "n_focus": int((y == 1).sum()), "n_relax": int((y == 0).sum()),
         "cv_accuracy": acc, "cv_confusion": cm, "blocks_accuracy": blocks_acc, "per_session": per_session,
-        "attention_only_accuracy": att_acc,
+        "attention_only_accuracy": att_acc, "no_muscle_accuracy": no_muscle_acc, "task_transfer": transfer,
         "chance_95": float(np.percentile(chance, 95)) if chance else None,
         "chance_p": (1 + sum(c >= acc for c in chance)) / (1 + len(chance)) if chance else None,
         "chance_shuffles": len(chance),
@@ -627,6 +664,14 @@ def format_report(meta):
                      + ("" if beat else "   <- this model is NOT clearly better than luck"))
     lines += [
         f"  bar    : band attention score alone, threshold picked per fold: {meta['attention_only_accuracy']*100:.1f}%",
+    ]
+    if meta.get("no_muscle_accuracy") is not None:
+        lines.append(f"  brain  : the same test without the muscle feature: {meta['no_muscle_accuracy']*100:.1f}%")
+    for task, v in (meta.get("task_transfer") or {}).items():
+        lines.append(f"  task   : {task} never seen in training (only {', '.join(v['trained_on'])}): {v['acc']*100:.1f}% "
+                     f"balanced, against {v['with_task']*100:.1f}% with it in training"
+                     + ("   <- knows the task, not focus" if v["acc"] < 0.6 else ""))
+    lines += [
         f"  apps   : {'will USE this model' if meta.get('usable') else 'will NOT use this model yet (attention score instead)'}",
         f"  confusion (rows = truth)      predicted relax   predicted focus",
         f"      actual relax              {cm[0][0]:>13}   {cm[0][1]:>15}",

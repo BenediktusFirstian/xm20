@@ -278,6 +278,29 @@ class Training(unittest.TestCase):
         self.assertLess(top["muscle"], 0)                     # less muscle when focused, as in the fake data
         self.assertIn("top_features", fm.load_meta("zz-unit-test"))
 
+    def test_reports_the_score_without_muscle(self):
+        meta = self.train()
+        self.assertLess(meta["no_muscle_accuracy"], meta["cv_accuracy"])     # muscle carries the fake data
+        self.assertEqual(meta["task_transfer"], {})                         # the fake rows name no focus task
+        self.assertIn("without the muscle feature", fm.format_report(meta))
+
+    def test_task_transfer_catches_a_model_that_only_knows_one_task(self):
+        # relax sits at 0, task "a" at +3 and task "b" at -3 on the one feature: each task is easy to tell from
+        # relax, but a model shown only one of them puts the other on the relax side.
+        rng = np.random.default_rng(4)
+        tasks = np.array((["", "a", "", "b"] * 2) * 2).repeat(20)
+        y = (tasks != "").astype(int)
+        X = rng.normal(0, 0.5, (len(y), 1)) + np.where(tasks == "a", 3.0, np.where(tasks == "b", -3.0, 0.0))[:, None]
+        half = len(y) // 2
+        splits = [(np.arange(half, len(y)), np.arange(half)), (np.arange(half), np.arange(half, len(y)))]
+        from sklearn.model_selection import cross_val_predict
+        pred = cross_val_predict(fm.make_pipeline_svm(), X, y, cv=splits)
+        out = fm.task_transfer(X, y, tasks, pred, splits)
+        self.assertEqual(sorted(out), ["a", "b"])
+        for v in out.values():
+            self.assertGreater(v["with_task"], 0.9)
+            self.assertLess(v["acc"], 0.6)
+
     def test_one_session_is_validated_on_held_out_blocks(self):
         meta = self.train(two_sessions=False)
         self.assertIsNone(meta["blocks_accuracy"])
