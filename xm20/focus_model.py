@@ -745,6 +745,10 @@ class FocusClassifier:
             except Exception:  # noqa: BLE001  unreadable model file: the band's score is all that is left
                 self.model = self.centring = None
                 self.source = "attention"
+        self._init_live(ema)
+
+    def _init_live(self, ema):
+        """The live smoothing and level state (rawfocus.RawFocus starts from this without loading a model)."""
         self.ema = ema
         self.p_raw = None
         self.p = None
