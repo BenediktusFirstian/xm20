@@ -60,6 +60,8 @@ SPRING_K, SPRING_D = 7.0, 4.6      # drone eases toward the focus value: ~1 s to
 KB_RATE = 0.55                     # keyboard mode: altitude units per second
 
 LEVEL_NAMES = [n for n, _ in LEVELS]
+# The model was trained with the eyes open on a mental task. Closed eyes raise alpha, which it reads as relaxing.
+HOW_TO = "Keep your eyes open and on the drone."
 ZONE = [pygame.Color(LEVEL_COLORS[n]) for n in LEVEL_NAMES]
 
 WHITE = pygame.Color(245, 246, 250)
@@ -424,6 +426,8 @@ def draw_overlay(screen, art, g):
         banner(screen, art, "band disconnected - waiting", RED)
     elif g.waiting:
         banner(screen, art, "reading your signal...", WHITE)
+    if not g.keyboard:
+        art.text(screen, HOW_TO, art.f_small, WHITE, midleft=(PANEL_W + 16, H - 14))
     art.text(screen, "U change person    K keyboard demo    P pause    Esc quit", art.f_small, WHITE,
              midright=(W - 16, H - 14))
 

@@ -403,6 +403,33 @@ def attention_bar(att, y, splits):
     return float((pred == y).mean())
 
 
+CHANCE_SHUFFLES = 200
+
+
+def block_shuffle_chance(X, y, blocks, sessions, splits, n=CHANCE_SHUFFLES, seed=0):
+    """What the same validation scores when the labels mean nothing: the focus / relax labels are dealt out again
+    among each session's whole blocks (a block keeps one label, a session keeps its number of each), and the model
+    is validated on the same folds, n times. With a handful of blocks this luck reaches well past 50%.
+    Returns the n accuracies, sorted."""
+    from sklearn.model_selection import cross_val_predict
+    rng = np.random.default_rng(seed)
+    block_ids, row_block = np.unique(blocks, return_inverse=True)
+    first = np.array([np.argmax(row_block == i) for i in range(len(block_ids))])
+    block_y, block_s = y[first], sessions[first]
+    out = []
+    for _ in range(n):
+        shuffled = block_y.copy()
+        for s in set(block_s.tolist()):
+            m = block_s == s
+            shuffled[m] = rng.permutation(block_y[m])
+        yp = shuffled[row_block]
+        try:
+            out.append(float((cross_val_predict(make_pipeline_svm(), X, yp, cv=splits) == yp).mean()))
+        except ValueError:                           # a training fold got one class only: no model, skip this deal
+            continue
+    return sorted(out)
+
+
 # ---------------------------------------------------------------- training
 def train(user):
     """Train one person's model from all of their sessions. "user" trains the shared model instead."""
@@ -461,6 +488,10 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
         idx = sessions == s
         per_session[s] = {"rows": int(idx.sum()), "acc": float((pred[idx] == y[idx]).mean())}
 
+    # the score luck alone gives with this few blocks. Not for the shared model: with several people its folds
+    # hold many blocks each, so luck stays near 50%, and 200 refits of the pooled data would take minutes.
+    chance = [] if "people" in extra else block_shuffle_chance(X, y, blocks, sessions, splits)
+
     att_acc = attention_bar(np.array([r.get("attention", 0) for r in clean], dtype=float), y, splits)
 
     # which features separate the classes within a session (Cohen's d, + means higher when focused)
@@ -483,6 +514,9 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
         "n_rows": len(rows), "n_clean": len(clean), "n_focus": int((y == 1).sum()), "n_relax": int((y == 0).sum()),
         "cv_accuracy": acc, "cv_confusion": cm, "blocks_accuracy": blocks_acc, "per_session": per_session,
         "attention_only_accuracy": att_acc,
+        "chance_95": float(np.percentile(chance, 95)) if chance else None,
+        "chance_p": (1 + sum(c >= acc for c in chance)) / (1 + len(chance)) if chance else None,
+        "chance_shuffles": len(chance),
         "usable": model_usable({"cv_accuracy": acc, "attention_only_accuracy": att_acc}),
         "top_features": top, "features": MODEL_FEATURES,
     }
@@ -586,6 +620,11 @@ def format_report(meta):
     ]
     if meta.get("blocks_accuracy") is not None:
         lines.append(f"           same-day (leave-blocks-out): {meta['blocks_accuracy']*100:.1f}%")
+    if meta.get("chance_95") is not None:
+        beat = meta["cv_accuracy"] > meta["chance_95"]
+        lines.append(f"  luck   : with the block labels shuffled ({meta['chance_shuffles']} times) the same test scores up to "
+                     f"{meta['chance_95']*100:.1f}% (95th percentile); p = {meta['chance_p']:.3f}"
+                     + ("" if beat else "   <- this model is NOT clearly better than luck"))
     lines += [
         f"  bar    : band attention score alone, threshold picked per fold: {meta['attention_only_accuracy']*100:.1f}%",
         f"  apps   : {'will USE this model' if meta.get('usable') else 'will NOT use this model yet (attention score instead)'}",
