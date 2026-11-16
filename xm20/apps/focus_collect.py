@@ -161,9 +161,13 @@ def typing_summary(stats):
 
 
 class CollectApp(tk.Tk):
+    # what collect1 (focus_collect1.py, the same window around another task) sets differently
+    TITLE = "XM20 focus data collector"
+    PICK_LABEL, PICK_RANGE, PICK_DEFAULT = "Blocks", range(MIN_BLOCKS, MAX_BLOCKS + 1), BLOCKS
+
     def __init__(self):
         super().__init__()
-        self.title("XM20 focus data collector" + (" (simulation)" if SIM else ""))
+        self.title(self.TITLE + (" (simulation)" if SIM else ""))
         self.geometry("880x660")
         self.configure(bg=BG)
         self.resizable(False, False)
@@ -211,9 +215,9 @@ class CollectApp(tk.Tk):
         self.entry.bind("<Return>", lambda e: self.start())
         picker = tk.Frame(self.name_frame, bg=BG)
         picker.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
-        tk.Label(picker, text="Blocks", bg=BG, fg=FG, font=(FONT, 12)).pack(side="left", padx=(0, 10))
+        tk.Label(picker, text=self.PICK_LABEL, bg=BG, fg=FG, font=(FONT, 12)).pack(side="left", padx=(0, 10))
         self.block_btns = {}
-        for n in range(MIN_BLOCKS, MAX_BLOCKS + 1):
+        for n in self.PICK_RANGE:
             b = tk.Label(picker, text=str(n), bg=PANEL, fg=DIM, font=(FONT, 12, "bold"), width=3, pady=4, cursor="hand2")
             b.pack(side="left", padx=2)
             b.bind("<Button-1>", lambda e, n=n: self.set_blocks(n))
@@ -228,7 +232,7 @@ class CollectApp(tk.Tk):
         if not current_user():
             hint.append("first time? type your name: this session is your calibration, the other apps then know you")
         tk.Label(self.name_frame, text="\n".join(hint), bg=BG, fg=DIM, font=(FONT, 10), justify="left").grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self.n_blocks = BLOCKS
+        self.n_blocks = self.PICK_DEFAULT
         self._prev_cache = {}
         self.meta_before = None
         self.name_var.trace_add("write", lambda *a: self.update_name_info())

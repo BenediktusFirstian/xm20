@@ -2,6 +2,7 @@
 xm20.py - entry point for the XM20 EEG headband toolkit.  Run from the repository root.
 
   python xm20.py collect              calibration: FOCUS / RELAX blocks, then the user's focus model is trained (~5 min)
+  python xm20.py collect1             another calibration: STEADY / UNSTEADY inside one letter task (~22 min), same model
   python xm20.py focus                live focus level: deep focus / focused / distracted / much distracted
   python xm20.py focus --report       print today's focus log summary
   python xm20.py viewer               live EEG, brainwave bands and predicted state
@@ -24,6 +25,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 # command -> (module, function, fixed leading arguments or None)
 COMMANDS = {
     "collect": ("xm20.apps.focus_collect", "main", None),
+    "collect1": ("xm20.apps.focus_collect1", "main", None),
     "focus": ("xm20.apps.focus", "main", None),
     "viewer": ("xm20.apps.viewer", "main", None),
     "flappy": ("xm20.apps.flappy", "main", None),

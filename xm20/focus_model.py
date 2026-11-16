@@ -65,7 +65,13 @@ from .profile import current_user, SHARED, is_shared, slug as _profile_slug
 from .paths import FOCUS_DATA_DIR as DATA_DIR, MODEL_DIR
 
 SESSIONS_INDEX = os.path.join(DATA_DIR, "sessions.csv")
-LABELS = ("relax", "focus")                       # class 0, class 1
+LABELS = ("relax", "focus")                       # collect's two conditions: class 0, class 1
+# collect1 (apps/focus_collect1.py) labels the seconds of ONE task "unsteady" / "steady" instead, from how evenly
+# the keys were pressed (xm20/steady.py). Both kinds of session train the same model: class 0 is relax or
+# unsteady, class 1 is focus or steady. A collect1 row carries task = STEADY_TASK, and its block is a whole run,
+# which holds both classes in stretches (a collect block holds one).
+CLASS = {"relax": 0, "unsteady": 0, "focus": 1, "steady": 1}
+STEADY_TASK = "steady"
 
 # ---------------------------------------------------------------- live levels
 # Levels from the smoothed focus probability. LENIENCY lowers every threshold, so a borderline second counts as
@@ -95,10 +101,13 @@ FEATURE_VERSION = 4      # 3: blinks are cut out of the features instead of drop
 MODEL_FEATURES = ["exponent", "offset", "theta", "alpha", "beta", "engage", "mobility", "complexity", "muscle"]
 # lapse: a typing second spent in a pause (set by collect); keys: key presses in that second, typing blocks only.
 # block_t0: when the row's block started (the slow window does not reach back past it). fv: FEATURE_VERSION.
+# steadiness, probe: collect1 only. How erratic the key presses were around this second (higher = more erratic),
+# and the answer to the thought probe that came within 10 s after it (steady.PROBE_OPTIONS), blank otherwise.
 ROW_FIELDS = (["t", "session", "block", "block_t0", "label", "task", "sec_in_block", "warmup", "artifact", "lapse",
-               "keys", "signal", "hum", "clip", "p2p", "lf", "clench", "blink", "blink_rate", "slow_clean", "attention",
-               "meditation", "fv"] + MODEL_FEATURES)
-LABEL_FIELDS = ("session", "block", "block_t0", "label", "task", "sec_in_block", "warmup", "lapse", "keys")
+               "keys", "steadiness", "probe", "signal", "hum", "clip", "p2p", "lf", "clench", "blink", "blink_rate",
+               "slow_clean", "attention", "meditation", "fv"] + MODEL_FEATURES)
+LABEL_FIELDS = ("session", "block", "block_t0", "label", "task", "sec_in_block", "warmup", "lapse", "keys",
+                "steadiness", "probe")
 CLENCH_SPAN = 0.25
 SLOW_CLEAN_MIN = 2      # fewer blink-free 2 s spectra than this in the slow window: the second is an artifact
 FAST_N, SLOW_N = int(FAST_S * FS), int(SLOW_S * FS)
@@ -288,7 +297,7 @@ def load_rows(user, report=None):
 
 def clean_rows(rows):
     """Rows training may use: labelled, and not an artifact, a block's warm-up or a typing pause."""
-    return [r for r in rows if r.get("label") in LABELS and not r.get("artifact") and not r.get("warmup")
+    return [r for r in rows if r.get("label") in CLASS and not r.get("artifact") and not r.get("warmup")
             and not r.get("lapse")]
 
 
@@ -413,29 +422,42 @@ def attention_bar(att, y, splits):
 
 
 CHANCE_SHUFFLES = 200
+CHANCE_BUDGET_S = 90       # stop shuffling after this long (once 20 are done): the refits grow with the data
 
 
-def block_shuffle_chance(X, y, blocks, sessions, splits, n=CHANCE_SHUFFLES, seed=0):
-    """What the same validation scores when the labels mean nothing: the focus / relax labels are dealt out again
-    among each session's whole blocks (a block keeps one label, a session keeps its number of each), and the model
-    is validated on the same folds, n times. With a handful of blocks this luck reaches well past 50%.
-    Returns the n accuracies, sorted."""
+def block_shuffle_chance(X, y, blocks, sessions, splits, n=None, seed=0, budget_s=None, score=None):
+    """What the same validation scores when the labels mean nothing, n times over, on the same folds.
+    A collect block has one label: the focus / relax labels are dealt out again among each session's whole blocks
+    (a session keeps its number of each). A collect1 run holds both labels in stretches: its label sequence is
+    slid along the run by a random amount, wrapping round, which keeps the stretches and their lengths but breaks
+    their timing against the signal. With a handful of blocks this luck reaches well past 50%.
+    score(labels, predictions) defaults to plain accuracy. Returns the scores, sorted."""
     from sklearn.model_selection import cross_val_predict
     rng = np.random.default_rng(seed)
     block_ids, row_block = np.unique(blocks, return_inverse=True)
-    first = np.array([np.argmax(row_block == i) for i in range(len(block_ids))])
+    rows_of = [np.flatnonzero(row_block == i) for i in range(len(block_ids))]
+    mixed = np.array([len(set(y[idx].tolist())) > 1 for idx in rows_of])
+    first = np.array([idx[0] for idx in rows_of])
     block_y, block_s = y[first], sessions[first]
+    score = score or (lambda truth, pred: float((pred == truth).mean()))
+    stop = time.time() + budget_s if budget_s else None
     out = []
-    for _ in range(n):
+    for _ in range(n or CHANCE_SHUFFLES):
         shuffled = block_y.copy()
         for s in set(block_s.tolist()):
-            m = block_s == s
+            m = (block_s == s) & ~mixed
             shuffled[m] = rng.permutation(block_y[m])
         yp = shuffled[row_block]
+        for i in np.flatnonzero(mixed):
+            idx = rows_of[i]
+            lo = max(1, min(30, len(idx) // 4))
+            yp[idx] = np.roll(y[idx], int(rng.integers(lo, max(lo + 1, len(idx) - lo + 1))))
         try:
-            out.append(float((cross_val_predict(make_pipeline_svm(), X, yp, cv=splits) == yp).mean()))
+            out.append(score(yp, cross_val_predict(make_pipeline_svm(), X, yp, cv=splits)))
         except ValueError:                           # a training fold got one class only: no model, skip this deal
             continue
+        if stop and len(out) >= 20 and time.time() > stop:
+            break
     return sorted(out)
 
 
@@ -451,7 +473,8 @@ def task_transfer(X, y, tasks, pred, splits):
     task, so the task is as new to the model as the session is. `pred` are the main score's out-of-fold predictions,
     for the same rows with the task in training. {task: {trained_on, rows, acc, with_task}}, balanced accuracies;
     empty with fewer than two focus tasks."""
-    names = sorted({t for t, c in zip(tasks.tolist(), y.tolist()) if c == 1 and t})
+    names = sorted({t for t, c in zip(tasks.tolist(), y.tolist()) if c == 1 and t and t != STEADY_TASK})
+    blocky = tasks != STEADY_TASK                    # collect1 rows have no relax and no task of their own: left out
     out = {}
     if len(names) < 2:
         return out
@@ -459,8 +482,8 @@ def task_transfer(X, y, tasks, pred, splits):
         seen = [n for n in names if n != held]
         got = np.full(len(y), -1)
         for tr, te in splits:
-            tr = tr[(y[tr] == 0) | np.isin(tasks[tr], seen)]
-            te = te[(y[te] == 0) | (tasks[te] == held)]
+            tr = tr[blocky[tr] & ((y[tr] == 0) | np.isin(tasks[tr], seen))]
+            te = te[blocky[te] & ((y[te] == 0) | (tasks[te] == held))]
             if len(set(y[tr].tolist())) == 2 and len(te):
                 got[te] = make_pipeline_svm().fit(X[tr], y[tr]).predict(X[te])
         m = got >= 0
@@ -468,6 +491,51 @@ def task_transfer(X, y, tasks, pred, splits):
             out[held] = {"trained_on": seen, "rows": int(m.sum()), "acc": balanced_accuracy(y[m], got[m]),
                          "with_task": balanced_accuracy(y[m], pred[m])}
     return out
+
+
+def _probe_code(v):
+    """A row's probe answer as an int, or -1 when it has none."""
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return -1
+
+
+def steady_check(X, y, sessions, blocks, sec, probe, pred, budget_s=30):
+    """The collect1 rows on their own, since that is the question collect1 exists to answer: can the signal tell a
+    steady second from an unsteady one inside one task? X is already z-scored per session; pred are the main
+    model's out-of-fold predictions for these rows. Returns None when there is too little to test, else:
+      acc          balanced accuracy of a model trained and tested on collect1 rows only, a whole session held out
+                   (a whole run, with one session)
+      chance_*     the same test with each run's labels slid along the run (block_shuffle_chance)
+      clock_acc    the same test for a model that sees only the time within the run: near 0.5 means the labels
+                   do not simply follow the clock
+      probes       how often the main model said class 1 in the seconds before "on the letters" answers and before
+                   "unrelated thoughts" / "blank" answers: {"on": (share, rows), "off": (share, rows)}"""
+    from sklearn.model_selection import GroupKFold, cross_val_predict
+    from .steady import ON_TASK, OFF_TASK
+    several = len(set(sessions.tolist())) >= 2
+    groups = sessions if several else blocks
+    if len(set(groups.tolist())) < 2 or len(set(y.tolist())) < 2:
+        return None
+    splits = list(GroupKFold(n_splits=min(len(set(groups.tolist())), 8)).split(X, y, groups))
+    try:
+        own = cross_val_predict(make_pipeline_svm(), X, y, cv=splits)
+        clock = cross_val_predict(make_pipeline_svm(), np.asarray(sec, dtype=float).reshape(-1, 1), y, cv=splits)
+    except ValueError:                               # a fold with one class only
+        return None
+    acc = balanced_accuracy(y, own)
+    chance = block_shuffle_chance(X, y, blocks, sessions, splits, budget_s=budget_s, score=balanced_accuracy)
+    said = {}
+    for key, answers in (("on", ON_TASK), ("off", OFF_TASK)):
+        m = np.isin(probe, answers)
+        said[key] = (float((pred[m] == 1).mean()) if m.any() else None, int(m.sum()))
+    return {"validation": "leave-one-session-out" if several else "leave-runs-out",
+            "sessions": len(set(sessions.tolist())), "runs": len(set(blocks.tolist())), "rows": int(len(y)),
+            "n_steady": int((y == 1).sum()), "n_unsteady": int((y == 0).sum()), "acc": acc,
+            "chance_95": float(np.percentile(chance, 95)) if chance else None,
+            "chance_p": (1 + sum(c >= acc for c in chance)) / (1 + len(chance)) if chance else None,
+            "chance_shuffles": len(chance), "clock_acc": balanced_accuracy(y, clock), "probes": said}
 
 
 # ---------------------------------------------------------------- training
@@ -501,10 +569,12 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
     X_raw = np.array([[r[k] for k in MODEL_FEATURES] for r in clean], dtype=float)
     sessions = np.array([r["session"] for r in clean])
     X = centre_by_session(X_raw, sessions)          # each session against itself; uses no labels, so no leak
-    y = np.array([LABELS.index(r["label"]) for r in clean])
+    y = np.array([CLASS[r["label"]] for r in clean])
     groups, blocks = np.asarray(cv_groups), np.asarray(blocks)
     uniq = sorted(set(blocks.tolist()))
-    if len(uniq) < 4 or len(set(y.tolist())) < 2:
+    # a collect block gives one stretch of one class, a collect1 run stretches of both: 4 such pieces, in 2+ blocks
+    pieces = set(zip(blocks.tolist(), y.tolist()))
+    if len(pieces) < 4 or len(uniq) < 2 or len(set(y.tolist())) < 2:
         raise ValueError(f"need at least 2 focus and 2 relax blocks with clean data, have {len(uniq)} blocks")
 
     def validate(g):
@@ -524,13 +594,16 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
         blocks_acc = float((validate(blocks)[0] == y).mean())
 
     per_session = {}
+    steady = np.array([r.get("task") == STEADY_TASK for r in clean])
     for s in sorted(set(sessions.tolist())):
         idx = sessions == s
-        per_session[s] = {"rows": int(idx.sum()), "acc": float((pred[idx] == y[idx]).mean())}
+        per_session[s] = {"rows": int(idx.sum()), "acc": float((pred[idx] == y[idx]).mean()),
+                          "kind": "collect1" if steady[idx].any() else "collect"}
 
     # the score luck alone gives with this few blocks. Not for the shared model: with several people its folds
     # hold many blocks each, so luck stays near 50%, and 200 refits of the pooled data would take minutes.
-    chance = [] if "people" in extra else block_shuffle_chance(X, y, blocks, sessions, splits)
+    chance = [] if "people" in extra else block_shuffle_chance(X, y, blocks, sessions, splits,
+                                                               budget_s=CHANCE_BUDGET_S)
 
     att_acc = attention_bar(np.array([r.get("attention", 0) for r in clean], dtype=float), y, splits)
 
@@ -539,6 +612,11 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
     brain = [i for i, k in enumerate(MODEL_FEATURES) if k != "muscle"]
     no_muscle_acc = float((cross_val_predict(make_pipeline_svm(), X[:, brain], y, cv=splits) == y).mean())
     transfer = task_transfer(X, y, np.array([r.get("task") or "" for r in clean]), pred, splits)
+    steady_meta = None                               # the collect1 rows on their own (not for the shared model)
+    if steady.any() and "people" not in extra:
+        steady_meta = steady_check(X[steady], y[steady], sessions[steady], blocks[steady],
+                                   np.array([float(r.get("sec_in_block") or 0) for r in clean])[steady],
+                                   np.array([_probe_code(r.get("probe")) for r in clean])[steady], pred[steady])
 
     # which features separate the classes within a session (Cohen's d, + means higher when focused)
     d = {}
@@ -560,6 +638,7 @@ def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
         "n_rows": len(rows), "n_clean": len(clean), "n_focus": int((y == 1).sum()), "n_relax": int((y == 0).sum()),
         "cv_accuracy": acc, "cv_confusion": cm, "blocks_accuracy": blocks_acc, "per_session": per_session,
         "attention_only_accuracy": att_acc, "no_muscle_accuracy": no_muscle_acc, "task_transfer": transfer,
+        "steady": steady_meta,
         "chance_95": float(np.percentile(chance, 95)) if chance else None,
         "chance_p": (1 + sum(c >= acc for c in chance)) / (1 + len(chance)) if chance else None,
         "chance_shuffles": len(chance),
@@ -660,9 +739,15 @@ def format_report(meta):
         f"{title}   trained {meta['trained'][:16].replace('T', ' ')}",
         f"  data   : {meta['n_sessions']} session(s), {meta['n_blocks']} blocks, {meta['n_rows']} rows, "
         f"{meta['n_clean']} clean ({meta['n_focus']} focus / {meta['n_relax']} relax)",
+    ]
+    st = meta.get("steady")
+    if st:
+        lines.append(f"           of these, collect1: {st['sessions']} session(s), {st['runs']} runs, {st['n_steady']} steady "
+                     f"/ {st['n_unsteady']} unsteady seconds (counted as focus / relax)")
+    lines += [
         f"  model  : {meta.get('model', 'old version: retrain')}",
         f"  score  : {meta.get('validation', 'leave-blocks-out')} accuracy {meta['cv_accuracy']*100:.1f}%"
-        + ("   <- harsh with only 4 blocks" if meta["n_blocks"] <= 4 and "people" not in meta else ""),
+        + ("   <- harsh with only 4 blocks" if meta["n_blocks"] <= 4 and "people" not in meta and not st else ""),
     ]
     if meta.get("blocks_accuracy") is not None:
         lines.append(f"           same-day (leave-blocks-out): {meta['blocks_accuracy']*100:.1f}%")
@@ -676,6 +761,19 @@ def format_report(meta):
     ]
     if meta.get("no_muscle_accuracy") is not None:
         lines.append(f"  brain  : the same test without the muscle feature: {meta['no_muscle_accuracy']*100:.1f}%")
+    if st:
+        luck = ""
+        if st.get("chance_95") is not None:
+            luck = (f"; luck reaches {st['chance_95']*100:.1f}% (p = {st['chance_p']:.3f})"
+                    + ("" if st["acc"] > st["chance_95"] else "   <- NOT clearly better than luck"))
+        lines.append(f"  steady : collect1 seconds alone, steady against unsteady ({st['validation']}): "
+                     f"{st['acc']*100:.1f}% balanced{luck}")
+        lines.append(f"  clock  : the time within the run alone predicts those labels at {st['clock_acc']*100:.1f}% "
+                     "(near 50% means they do not just follow the clock)")
+        (on, n_on), (off, n_off) = st["probes"]["on"], st["probes"]["off"]
+        if n_on and n_off:
+            lines.append(f"  probes : the model said focused in {on*100:.0f}% of the seconds before 'on the letters' answers "
+                         f"({n_on} s) and in {off*100:.0f}% before 'unrelated / blank' answers ({n_off} s)")
     for task, v in (meta.get("task_transfer") or {}).items():
         lines.append(f"  task   : {task} never seen in training (only {', '.join(v['trained_on'])}): {v['acc']*100:.1f}% "
                      f"balanced, against {v['with_task']*100:.1f}% with it in training"
@@ -691,7 +789,8 @@ def format_report(meta):
             lines.append(f"  {p}, while held out: {v['acc']*100:.0f}% over {v['rows']} rows")
     else:
         for s, v in meta["per_session"].items():
-            lines.append(f"  session {s}: {v['acc']*100:.0f}% over {v['rows']} rows")
+            lines.append(f"  session {s}{' (collect1)' if v.get('kind') == 'collect1' else ''}: "
+                         f"{v['acc']*100:.0f}% over {v['rows']} rows")
     feats = ", ".join(f"{k} ({'+' if v > 0 else ''}{v:.1f})" for k, v in meta["top_features"][:6])
     lines.append(f"  most separating features (d, + = higher when focused): {feats}")
     if meta.get("skipped_sessions"):

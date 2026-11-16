@@ -127,7 +127,7 @@ def load_band():
         if not rows:
             continue
         out[p] = (np.array([[r[k] for k in F] for r in rows], dtype=float),
-                  np.array([fm.LABELS.index(r["label"]) for r in rows]),
+                  np.array([fm.CLASS[r["label"]] for r in rows]),
                   np.array([r["session"] for r in rows]),
                   np.array([f"{r['session']}#{int(r['block'])}" for r in rows]),
                   np.array([r["t"] for r in rows], dtype=float))

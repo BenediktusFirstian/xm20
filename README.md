@@ -41,11 +41,17 @@ same commands, numbered in this order.
 run retrains on all of that user's sessions, and the model usually only becomes solid after two or three. From
 the second session on, the score it reports is "trained on the other days, tested on this one".
 
+`collect1` is a second way to collect, for the same model. `collect` compares two different things to do (a
+task against breathing), so what it teaches is "on a task" against "resting". `collect1` takes both classes
+from one letter task and labels each second by how the task was going: steady, or unsteady. It is longer (about
+22 minutes) and its scores will look lower, because it asks a harder question. See "collect1" below.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `python xm20.py collect` | The calibration: your name (it becomes the current user), then alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. The session's raw EEG is saved next to its rows, so the features can be recomputed when they change. The start screen picks 2 to 8 blocks (default 8, about 5 min) and shows what that name already has; every session adds to the same person's earlier ones and the model retrains on all of them (before / after accuracy shown). A first session needs 4+ blocks to train. FOCUS blocks take turns between letter counting and a typing test (accuracy, net speed and pauses; seconds spent in a pause are left out of training). Options: `--blocks 6` (pre-select, total), `--block-s 45`, `--task letters` / `typing` / `subtract` (one focus task only). |
+| `python xm20.py collect1` | Another way to collect, training the same model on all of a person's sessions of both kinds. One letter a second fades into the next at the dot: press SPACE for every letter except X, hold back on X. 3 runs of 6 minutes (the start screen picks 1 to 3), with a break between runs and a first-time practice. About once a minute a question asks where your attention was just before (one number key). Nothing is scored on screen during a run. At the end each second is labelled steady or unsteady from the key presses, the labels are checked, and the model is retrained. Besides the rows and the raw EEG it saves `<session>.task.json`: every letter, key press and answer. Options: `--runs 2`, `--run-s 360`, `--probe-s 60` (average time between questions), `--practice`. |
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). A second estimate, "no calibration" (`xm20/rawfocus.py`: a fixed formula on the live features, read against this session's own running average, no model), runs beside it as a blue line for comparison, with how often the two agree; `N` hides it. Logs both to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
 | `python xm20.py viewer` | Two live graphs, the raw EEG and the frequency bands (delta to gamma, share of the signal over the last minute; delta is labelled "eyes" and gamma "muscle", because at the forehead that is mostly what they are), plus an info panel with a **predicted state** worked out from the raw EEG alone, and the reason for it. The state uses theta, alpha and beta only, with blinks cut out, and the signal's roughness for "tense". No user, profile or model, and nothing saved unless `--log` (raw CSV appends to `data/raw/`). `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
@@ -66,6 +72,8 @@ xm20/
   stream.py             Bluetooth connection in a background thread, auto-reconnect, ThinkGear parser,
                         clench / blink detection with adaptive thresholds, simulation mode
   features.py           signal maths: spectra, 1/f fit, periodic band power, Hjorth, muscle
+  steady.py             collect1's logic: letter sequence, which press belongs to which letter, the steadiness
+                        trace, the steady / unsteady label of each second and the checks on those labels
   profile.py            the name rule and the "current user" pointer
   focus_model.py        the focus model: feature rows (shared by training and live use), raw-EEG replay,
                         per-session re-centring, RBF-SVM with grouped validation, FocusClassifier with
@@ -75,7 +83,7 @@ xm20/
   soundscape.py         adapt's sound: seamless looping noise / WAV, equal-power crossfades, own volume only
   screen.py             adapt's screen warmth: gamma ramp per display, gradual fades, backup and guaranteed reset
   paths.py              where data/ and models/ live
-  apps/                 focus_collect, focus, viewer, flappy, drone, adapt, scan
+  apps/                 focus_collect, focus_collect1, focus, viewer, flappy, drone, adapt, scan
 launchers/              double-click .bat files (Windows)
 sounds/                 optional WAVs for adapt (e.g. rain.wav; set it as the low_focus sound in adapt's CONFIG)
 docs/DEVICE.md          what we know about the band: identity, UUIDs, packet format, unknown bytes
@@ -156,6 +164,56 @@ and say so.
 Each session's raw EEG is kept (`<session>.raw.npz`). When the features change, `train` replays it through the
 same code the live apps use and rebuilds the rows, so nothing has to be collected again. A model trained on
 older features is ignored until `python xm20.py train` rebuilds it.
+
+### collect1: steady against unsteady, inside one task
+
+`collect` labels a whole block by what the person was asked to do. Its two conditions differ in what is on the
+screen, in breathing and in blinking, and a model can use any of that. `collect1` follows the gradual-onset
+continuous performance task from attention research instead (Esterman 2014; Fortenbaugh 2015, 2018), which has
+been run on this kind of single forehead sensor (Zhang 2021: 73.5% in 18 people, with a validation that
+probably flatters it). The reasoning and the sources are in `reports/Focus and unfocus labelling methods.md`.
+
+A letter starts every second, fading in over 0.8 s while the one before fades out. The person presses SPACE
+for every letter except X. A press from 0.56 s to 1.32 s after a letter's start belongs to that letter; a press
+in the gap between two letters goes to the one that has none yet. Each correct press is then compared with the
+average reaction time of its own quarter of the run, so slowing down over a run is not read as unsteadiness.
+Those deviations, smoothed over about 9 letters, are the steadiness trace. Per run:
+
+| Label | Which seconds |
+|---|---|
+| steady (class 1, with focus) | the third of the run where the trace is lowest |
+| unsteady (class 0, with relax) | the third where it is highest; the seconds before a wrong press (on X) or a missed press; 3 or more missed presses in a row |
+| not used | the third in between; the first 10 s of a run; the 5 s after a question; the second of a mistake and the seconds after it; 30 s or more without any press; artifacts |
+
+The window before a mistake is 10 s when mistakes are rare and shrinks to a quarter of the average gap between
+mistakes when they come often (the window after it: 3 s, or an eighth of that gap). That shrinking is this
+project's own rule: at the error rates in the published studies a fixed 10 s before every mistake would cover
+most of a run.
+
+"Steady" is not the same as focused. In the studies, steadiness and what people say about their own attention
+agree only loosely, and a steady hand with the mind elsewhere exists. That is what the questions are for: their
+answers are saved beside the rows and never used as labels, so the labels and the model can be checked
+against them.
+
+Before training, the labels are checked from the key presses alone, with no EEG:
+
+- **real**: the trace's ups and downs must be larger than those of the same presses in a random order (500
+  reshuffles). If they are not (p of 0.05 or more), the session is saved but its labels are left out of training.
+- **mistakes**: wrong and missed presses in the most erratic third against the steadiest third.
+- **repeats**: the trace built from the odd letters against the one built from the even letters.
+- **probes**: how uneven the presses were before "unrelated thoughts" / "blank" answers and before "on the
+  letters" answers.
+
+Training treats a run as one block. Because a run holds both classes, the luck test slides each run's labels
+along the run instead of swapping whole blocks. When a person has collect1 sessions the report adds three
+lines: **steady**, a model trained and tested on the collect1 seconds alone with its own luck level, which is
+the honest answer to "can the signal tell steady from unsteady"; **clock**, what the time within the run alone
+predicts (near 50% means the labels do not just follow the clock); and **probes**, how often the model said
+focused in the seconds before each kind of answer. One collect1 session needs 2 runs or more to be tested.
+
+Not built: probes during real work in `adapt`, the fast / slow kinds of lapse as separate labels, and the
+key-press checks on the raw EEG (averaging the signal around each press, a decoy run of deliberately uneven
+pressing).
 
 ### One person, one name
 
