@@ -52,6 +52,8 @@ from one letter task and labels each second by how the task was going: steady, o
 |---|---|
 | `python xm20.py collect` | The calibration: your name (it becomes the current user), then alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. The session's raw EEG is saved next to its rows, so the features can be recomputed when they change. The start screen picks 2 to 8 blocks (default 8, about 5 min) and shows what that name already has; every session adds to the same person's earlier ones and the model retrains on all of them (before / after accuracy shown). A first session needs 4+ blocks to train. FOCUS blocks take turns between letter counting and a typing test (accuracy, net speed and pauses; seconds spent in a pause are left out of training). Options: `--blocks 6` (pre-select, total), `--block-s 45`, `--task letters` / `typing` / `subtract` (one focus task only). |
 | `python xm20.py collect1` | Another way to collect, training the same model on all of a person's sessions of both kinds. One letter a second fades into the next at the dot: press SPACE for every letter except X, hold back on X. 3 runs of 6 minutes (the start screen picks 1 to 3), with a break between runs and a first-time practice. About once a minute a question asks where your attention was just before (one number key). Nothing is scored on screen during a run. At the end each second is labelled steady or unsteady from the key presses, the labels are checked, and the model is retrained. Besides the rows and the raw EEG it saves `<session>.task.json`: every letter, key press and answer. Options: `--runs 2`, `--run-s 360`, `--probe-s 60` (average time between questions), `--practice`. |
+| `python xm20.py relabel [user]` | Works out the steady / unsteady labels of every collect1 session again, from the letters, key presses and answers saved in its `.task.json`, with the rules as they are now in `xm20/steady.py`. Nothing has to be recorded again when a rule changes. It prints each session's label counts before and after and its label checks; retrain afterwards. |
+| `python xm20.py breathe` | A paced breathing break, no band needed: a dot grows for 4 s (in) and shrinks for 6 s (out), six breaths a minute, for 4 minutes. One key press before and after rates how calm you feel; each break adds a line to `data/breathe_log.csv`. Options: `--minutes 3` (1 to 10), `--rate 5.5` (4.5 to 7 breaths a minute). It is the one kind of "frequency matching" that held up in `reports/Entrainment and vehicle sleep.md`, for calm, not for focus. |
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). A second estimate, "no calibration" (`xm20/rawfocus.py`: a fixed formula on the live features, read against this session's own running average, no model), runs beside it as a blue line for comparison, with how often the two agree; `N` hides it. Logs both to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
 | `python xm20.py viewer` | Two live graphs, the raw EEG and the frequency bands (delta to gamma, share of the signal over the last minute; delta is labelled "eyes" and gamma "muscle", because at the forehead that is mostly what they are), plus an info panel with a **predicted state** worked out from the raw EEG alone, and the reason for it. The state uses theta, alpha and beta only, with blinks cut out, and the signal's roughness for "tense". No user, profile or model, and nothing saved unless `--log` (raw CSV appends to `data/raw/`). `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
@@ -83,7 +85,7 @@ xm20/
   soundscape.py         adapt's sound: seamless looping noise / WAV, equal-power crossfades, own volume only
   screen.py             adapt's screen warmth: gamma ramp per display, gradual fades, backup and guaranteed reset
   paths.py              where data/ and models/ live
-  apps/                 focus_collect, focus_collect1, focus, viewer, flappy, drone, adapt, scan
+  apps/                 focus_collect, focus_collect1, breathe, focus, viewer, flappy, drone, adapt, scan
 launchers/              double-click .bat files (Windows)
 sounds/                 optional WAVs for adapt (e.g. rain.wav; set it as the low_focus sound in adapt's CONFIG)
 docs/DEVICE.md          what we know about the band: identity, UUIDs, packet format, unknown bytes
@@ -210,6 +212,11 @@ lines: **steady**, a model trained and tested on the collect1 seconds alone with
 the honest answer to "can the signal tell steady from unsteady"; **clock**, what the time within the run alone
 predicts (near 50% means the labels do not just follow the clock); and **probes**, how often the model said
 focused in the seconds before each kind of answer. One collect1 session needs 2 runs or more to be tested.
+
+By default a person's model is trained on their sessions of both kinds. `python xm20.py train <name> --only
+collect1` (or `--only collect`) trains it on one kind alone, and the choice stays with the model: the retraining
+at the end of every later session keeps to it, and the report says which sessions were left out.
+`--only all` goes back to every session.
 
 Not built: probes during real work in `adapt`, the fast / slow kinds of lapse as separate labels, and the
 key-press checks on the raw EEG (averaging the signal around each press, a decoy run of deliberately uneven

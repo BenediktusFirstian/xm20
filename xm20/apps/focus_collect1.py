@@ -48,6 +48,7 @@ import time
 from datetime import datetime
 
 from xm20 import steady as st
+from xm20.steady import score_run, label_session, checks_text
 from xm20.stream import FS
 from xm20.profile import set_current, is_shared
 from xm20.focus_model import (extract_row, save_session, append_session_index, load_rows, clean_rows, load_meta,
@@ -63,7 +64,6 @@ PRACTICE_S = 40.0
 PROBE_TIMEOUT_S = 30.0                         # an unanswered question is skipped after this long
 RESUME_S = 1.5                                 # the dot alone, between an answer and the letters coming back
 LATE_PRESS_S = 0.6                             # a press this soon after a run or segment ends still counts for it
-REAL_P = 0.05                                  # the labels are used when the trace beats chance at this level
 FADE_STEPS = 32
 LETTER_FONT = (FONT, 64, "bold")
 
@@ -83,75 +83,6 @@ def new_run(t0, run_s, probe_s, rng, practice=False):
     cuts = [] if practice else st.probe_points(n, 0.75 * probe_s, 1.25 * probe_s, rng)
     return {"t0": t0, "t1": None, "letters": st.make_letters(n, rng), "bounds": [0] + cuts + [n], "seg": 0,
             "seg_t0": t0, "onsets": [], "segs": [], "presses": [], "probes": [], "practice": practice}
-
-
-def score_run(run):
-    """Reaction times, outcomes and the steadiness trace of a finished run (see xm20/steady.py)."""
-    n = len(run["onsets"])
-    targets = [c == st.TARGET for c in run["letters"][:n]]
-    rt, outcome = st.score_trials(run["onsets"], targets, run["segs"], run["presses"])
-    z = st.deviations(rt, outcome)
-    return {"rt": rt, "outcome": outcome, "z": z, "trace": st.smooth(z, run["segs"]) if z is not None else None}
-
-
-def label_session(rows, runs, scored):
-    """Fill in label, steadiness and probe on every row from its run's key presses. Returns the checks:
-    {"real_p", "mistakes", "split", "probes", "valid"}. If the trace does not beat chance (valid False) every
-    label is blanked, so the session is saved but training leaves it out."""
-    for i, (run, sc) in enumerate(zip(runs, scored)):
-        mine = [r for r in rows if r["block"] == i]
-        times = [r["t"] for r in mine]
-        labels = st.label_run(times, [r["block_t0"] for r in mine], run["t0"], run["onsets"], sc["rt"],
-                              sc["outcome"], sc["trace"])
-        answers = st.probe_answers(times, [(p["t"], p["answer"]) for p in run["probes"]])
-        for r, lab, ans in zip(mine, labels, answers):
-            r.update(label=lab["label"], steadiness=lab["steadiness"], probe=ans, why=lab["why"])
-    real_p = st.check_real([(sc["z"], run["segs"]) for run, sc in zip(runs, scored)])
-    checks = {
-        "real_p": real_p,
-        "valid": real_p is not None and real_p < REAL_P,
-        "mistakes": st.check_mistakes([(sc["trace"], sc["outcome"]) for sc in scored]),
-        "split": st.check_split([(sc["z"], run["segs"]) for run, sc in zip(runs, scored)]),
-        "probes": st.check_probes([(run["onsets"], sc["z"], [(p["t"], p["answer"]) for p in run["probes"]])
-                                   for run, sc in zip(runs, scored)]),
-    }
-    if not checks["valid"]:
-        for r in rows:
-            r["label"] = ""
-    return checks
-
-
-def checks_text(checks, scored):
-    """The label checks in plain words, for the end-of-session report."""
-    wrong = sum(sc["outcome"].count("wrong") for sc in scored)
-    targets = wrong + sum(sc["outcome"].count("held") for sc in scored)
-    miss = sum(sc["outcome"].count("miss") for sc in scored)
-    plain = miss + sum(sc["outcome"].count("hit") for sc in scored)
-    lines = ["Label checks (from the key presses alone, no EEG)",
-             f"  task     : wrong presses on {wrong} of {targets} X's, missed presses on {miss} of {plain} other letters"]
-    p = checks["real_p"]
-    if p is None:
-        lines.append("  real     : too few correct presses to build a steadiness trace")
-    else:
-        lines.append(f"  real     : the trace's ups and downs beat a random reshuffle of the same presses, p = {p:.3f}"
-                     + ("" if checks["valid"] else f"   <- not under {REAL_P}: no better than chance"))
-    (we, wn), (ws, wsn) = checks["mistakes"]["wrong"]
-    (me, mn), (ms, msn) = checks["mistakes"]["miss"]
-    if wn and wsn and mn and msn:
-        more = (we / wn > ws / wsn) + (me / mn > ms / msn)
-        lines.append(f"  mistakes : erratic third {we}/{wn} wrong, {me}/{mn} missed; steady third {ws}/{wsn} wrong, "
-                     f"{ms}/{msn} missed   ({('neither', 'one', 'both')[more]} higher when erratic)")
-    if checks["split"] is not None:
-        lines.append(f"  repeats  : traces from the odd and the even letters correlate r = {checks['split']:.2f}")
-    (on, n_on), (off, n_off) = checks["probes"]["on"], checks["probes"]["off"]
-    if n_on and n_off:
-        lines.append(f"  probes   : unevenness before {n_off} 'unrelated / blank' answer(s) {off:.2f}, before {n_on} "
-                     f"'on the letters' answer(s) {on:.2f}   ({'higher' if off > on else 'not higher'} when off task)")
-    else:
-        lines.append(f"  probes   : {n_on} 'on the letters' and {n_off} 'unrelated / blank' answers: both are needed to compare")
-    if not checks["valid"]:
-        lines.append("  -> this session is saved, but its labels are left out of training.")
-    return "\n".join(lines)
 
 
 class Collect1App(CollectApp):

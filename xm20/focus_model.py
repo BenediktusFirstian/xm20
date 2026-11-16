@@ -11,6 +11,7 @@ Live use      : clf = FocusClassifier(user)
                 clf.source: "model" (your usable model) > "user_model" (the shared one) > "attention" (the band's own)
 
     python xm20.py train  [user]     # (re)train from all of the user's sessions, print report
+    python xm20.py train  [user] --only collect1     # ... from one kind of session (collect / collect1 / all)
     python xm20.py report [user]     # print the saved model's report
     python xm20.py models            # users with data and models
 
@@ -539,18 +540,35 @@ def steady_check(X, y, sessions, blocks, sec, probe, pred, budget_s=30):
 
 
 # ---------------------------------------------------------------- training
-def train(user):
-    """Train one person's model from all of their sessions. "user" trains the shared model instead."""
+KINDS = ("collect", "collect1")
+
+
+def train(user, only=None):
+    """Train one person's model from their sessions. "user" trains the shared model instead.
+    only: "collect" or "collect1" uses that kind of session alone, "all" uses every session, and None keeps
+    whatever this person's model was last trained with. The choice is saved with the model, so the retraining
+    at the end of every collect or collect1 session keeps to it."""
     if is_shared(user):
         meta = train_shared()
         if meta is None:
             raise ValueError("no focus sessions from anyone yet: run xm20.py collect with your own name first")
         return meta
+    if only is None:
+        only = (load_meta(user) or {}).get("only")
+    if only == "all":
+        only = None
+    if only is not None and only not in KINDS:
+        raise ValueError(f"--only takes {', '.join(KINDS)} or all, not {only!r}")
     skipped = []
     rows = load_rows(user, skipped)
+    every = {r["session"] for r in rows}
+    if only:
+        rows = [r for r in rows if (r.get("task") == STEADY_TASK) == (only == "collect1")]
+    left_out = len(every) - len({r["session"] for r in rows})
     clean = clean_rows(rows)
     if not clean:
-        raise ValueError(f"no training data for {user}: run xm20.py collect first")
+        raise ValueError(f"no training data for {user}{f' in {only} sessions' if only else ''}: "
+                         f"run xm20.py {only or 'collect'} first")
     blocks = np.array([f"{r['session']}#{int(r['block'])}" for r in clean])
     sessions = np.array([r["session"] for r in clean])
     if len(set(sessions.tolist())) >= 2:
@@ -558,7 +576,8 @@ def train(user):
     else:
         groups, validation = blocks, "leave-blocks-out (one session: not yet tested on a new day)"
     return _fit_and_save(slug(user), rows, clean, cv_groups=groups, blocks=blocks,
-                         extra={"validation": validation, "skipped_sessions": skipped})
+                         extra={"validation": validation, "skipped_sessions": skipped, "only": only,
+                                "sessions_left_out": left_out})
 
 
 def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
@@ -740,6 +759,9 @@ def format_report(meta):
         f"  data   : {meta['n_sessions']} session(s), {meta['n_blocks']} blocks, {meta['n_rows']} rows, "
         f"{meta['n_clean']} clean ({meta['n_focus']} focus / {meta['n_relax']} relax)",
     ]
+    if meta.get("only"):
+        lines.append(f"           only {meta['only']} sessions are used; {meta.get('sessions_left_out', 0)} other session(s) "
+                     f"left out  (python xm20.py train {meta['user']} --only all  uses every session again)")
     st = meta.get("steady")
     if st:
         lines.append(f"           of these, collect1: {st['sessions']} session(s), {st['runs']} runs, {st['n_steady']} steady "
@@ -1010,6 +1032,11 @@ class FocusClassifier:
 # ---------------------------------------------------------------- CLI
 def cli(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
+    only = None
+    if "--only" in argv:                              # train --only collect1 | collect | all
+        i = argv.index("--only")
+        only = argv[i + 1] if len(argv) > i + 1 else ""
+        del argv[i:i + 2]
     cmd = argv[0] if argv else "report"
     user = argv[1] if len(argv) > 1 else current_user()
     if cmd == "list":
@@ -1022,7 +1049,10 @@ def cli(argv=None):
     elif cmd == "train":
         if not user:
             sys.exit("no current user: pass a name, e.g.  python xm20.py train alice")
-        print(format_report(train(user)))
+        try:
+            print(format_report(train(user, only=only)))
+        except ValueError as e:                      # nothing to train on, or a wrong --only
+            sys.exit(str(e))
     else:
         meta = load_meta(user) if user else None
         print(format_report(meta) if meta else f"no model for {user!r}: run xm20.py collect, or  train <user>")

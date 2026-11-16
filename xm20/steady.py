@@ -20,7 +20,12 @@ Words used below:
   segment   the trials between two thought probes; a run is a few segments.
 """
 import bisect
+import collections
+import json
 import math
+import os
+import sys
+from datetime import datetime
 
 import numpy as np
 
@@ -41,6 +46,7 @@ PRE_MISTAKE_S = 10.0                 # at most this long before a mistake counts
 POST_MISTAKE_S = 3.0                 # ... and at most this long after it is dropped (the mistake's own second too)
 TUNE_OUT_S = 30.0                    # this long with no press at all: not doing the task, dropped
 MISS_RUN = 3                         # this many missed presses in a row: unsteady
+REAL_P = 0.05                        # a session's labels are used when its trace beats chance at this level
 PROBE_ROW_S = 10.0                   # a probe's answer is attached to the rows this long before it
 PROBE_OPTIONS = [(1, "on the letters"),
                  (2, "on how I am doing, or how long this is taking"),
@@ -364,3 +370,119 @@ def check_probes(runs, window_s=20.0):
             if key and m.any():
                 got[key].append(float(z[m].mean()))
     return {k: ((float(np.mean(v)) if v else None), len(v)) for k, v in got.items()}
+
+
+# ---------------------------------------------------------------- a whole session: score, label, report, relabel
+def score_run(run):
+    """Reaction times, outcomes and the steadiness trace of a finished run (see xm20/steady.py)."""
+    n = len(run["onsets"])
+    targets = [c == TARGET for c in run["letters"][:n]]
+    rt, outcome = score_trials(run["onsets"], targets, run["segs"], run["presses"])
+    z = deviations(rt, outcome)
+    return {"rt": rt, "outcome": outcome, "z": z, "trace": smooth(z, run["segs"]) if z is not None else None}
+
+
+def label_session(rows, runs, scored):
+    """Fill in label, steadiness and probe on every row from its run's key presses. Returns the checks:
+    {"real_p", "mistakes", "split", "probes", "valid"}. If the trace does not beat chance (valid False) every
+    label is blanked, so the session is saved but training leaves it out."""
+    for i, (run, sc) in enumerate(zip(runs, scored)):
+        mine = [r for r in rows if r["block"] == i]
+        times = [r["t"] for r in mine]
+        labels = label_run(times, [r["block_t0"] for r in mine], run["t0"], run["onsets"], sc["rt"],
+                              sc["outcome"], sc["trace"])
+        answers = probe_answers(times, [(p["t"], p["answer"]) for p in run["probes"]])
+        for r, lab, ans in zip(mine, labels, answers):
+            r.update(label=lab["label"], steadiness=lab["steadiness"], probe=ans, why=lab["why"])
+    real_p = check_real([(sc["z"], run["segs"]) for run, sc in zip(runs, scored)])
+    checks = {
+        "real_p": real_p,
+        "valid": real_p is not None and real_p < REAL_P,
+        "mistakes": check_mistakes([(sc["trace"], sc["outcome"]) for sc in scored]),
+        "split": check_split([(sc["z"], run["segs"]) for run, sc in zip(runs, scored)]),
+        "probes": check_probes([(run["onsets"], sc["z"], [(p["t"], p["answer"]) for p in run["probes"]])
+                                   for run, sc in zip(runs, scored)]),
+    }
+    if not checks["valid"]:
+        for r in rows:
+            r["label"] = ""
+    return checks
+
+
+def checks_text(checks, scored):
+    """The label checks in plain words, for the end-of-session report."""
+    wrong = sum(sc["outcome"].count("wrong") for sc in scored)
+    targets = wrong + sum(sc["outcome"].count("held") for sc in scored)
+    miss = sum(sc["outcome"].count("miss") for sc in scored)
+    plain = miss + sum(sc["outcome"].count("hit") for sc in scored)
+    lines = ["Label checks (from the key presses alone, no EEG)",
+             f"  task     : wrong presses on {wrong} of {targets} X's, missed presses on {miss} of {plain} other letters"]
+    p = checks["real_p"]
+    if p is None:
+        lines.append("  real     : too few correct presses to build a steadiness trace")
+    else:
+        lines.append(f"  real     : the trace's ups and downs beat a random reshuffle of the same presses, p = {p:.3f}"
+                     + ("" if checks["valid"] else f"   <- not under {REAL_P}: no better than chance"))
+    (we, wn), (ws, wsn) = checks["mistakes"]["wrong"]
+    (me, mn), (ms, msn) = checks["mistakes"]["miss"]
+    if wn and wsn and mn and msn:
+        more = (we / wn > ws / wsn) + (me / mn > ms / msn)
+        lines.append(f"  mistakes : erratic third {we}/{wn} wrong, {me}/{mn} missed; steady third {ws}/{wsn} wrong, "
+                     f"{ms}/{msn} missed   ({('neither', 'one', 'both')[more]} higher when erratic)")
+    if checks["split"] is not None:
+        lines.append(f"  repeats  : traces from the odd and the even letters correlate r = {checks['split']:.2f}")
+    (on, n_on), (off, n_off) = checks["probes"]["on"], checks["probes"]["off"]
+    if n_on and n_off:
+        lines.append(f"  probes   : unevenness before {n_off} 'unrelated / blank' answer(s) {off:.2f}, before {n_on} "
+                     f"'on the letters' answer(s) {on:.2f}   ({'higher' if off > on else 'not higher'} when off task)")
+    else:
+        lines.append(f"  probes   : {n_on} 'on the letters' and {n_off} 'unrelated / blank' answers: both are needed to compare")
+    if not checks["valid"]:
+        lines.append("  -> this session is saved, but its labels are left out of training.")
+    return "\n".join(lines)
+
+
+def relabel(user):
+    """Work out the labels of every collect1 session of this user again, from the letters, key presses and
+    answers saved in its .task.json, with the rules as they are now in this file. The rows' features are not
+    touched. Returns [(session, labels before, labels after, checks, scored)], the label counts as Counters with
+    "-" for unused seconds. Retrain afterwards (xm20.py train)."""
+    from . import focus_model as fm
+    fm.load_rows(user)                              # brings every session's features up to date first
+    out = []
+    for path in fm.list_sessions(user):
+        task = path[:-4] + ".task.json"
+        if not os.path.exists(task):
+            continue                                # a collect session
+        with open(task, encoding="utf-8") as fh:
+            info = json.load(fh)
+        session = os.path.basename(path)[:-4]
+        rows = fm._read_rows(path)
+        before = collections.Counter(r.get("label") or "-" for r in rows)
+        scored = [score_run(run) for run in info["runs"]]
+        checks = label_session(rows, info["runs"], scored)
+        fm._write_rows(path, rows, session)
+        info.update(checks=checks, relabelled=datetime.now().isoformat(timespec="seconds"))
+        with open(task, "w", encoding="utf-8") as fh:
+            json.dump(info, fh)
+        out.append((session, before, collections.Counter(r.get("label") or "-" for r in rows), checks, scored))
+    return out
+
+
+def cli(argv=None):
+    """python xm20.py relabel [user]"""
+    from . import focus_model as fm
+    argv = sys.argv[1:] if argv is None else list(argv)
+    user = argv[0] if argv else fm.current_user()
+    if not user:
+        sys.exit("no current user: pass a name, e.g.  python xm20.py relabel alice")
+    done = relabel(user)
+    if not done:
+        print(f"{user} has no collect1 sessions to relabel")
+        return
+    for session, before, after, checks, scored in done:
+        def count(c):
+            return f"{c['steady']} steady / {c['unsteady']} unsteady / {c['-']} unused"
+        print(f"session {session}: was {count(before)}, now {count(after)}")
+        print(checks_text(checks, scored) + "\n")
+    print(f"Labels rewritten. Retrain with:  python xm20.py train {user}")

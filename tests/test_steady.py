@@ -365,5 +365,92 @@ class Session(unittest.TestCase):
         self.assertIn("left out of training", c1.checks_text(checks, scored))
 
 
+class OnDisk(unittest.TestCase):
+    """relabel and train --only, which work from a person's saved sessions."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = (fm.MODEL_DIR, fm.DATA_DIR, fm.CHANCE_SHUFFLES)
+        fm.MODEL_DIR = fm.DATA_DIR = self.tmp.name
+        fm.CHANCE_SHUFFLES = 25
+
+    def tearDown(self):
+        fm.MODEL_DIR, fm.DATA_DIR, fm.CHANCE_SHUFFLES = self.saved
+        self.tmp.cleanup()
+
+    def save(self, name, rows):
+        os.makedirs(fm.user_dir("zz-unit-test"), exist_ok=True)
+        path = os.path.join(fm.user_dir("zz-unit-test"), name + ".csv")
+        fm._write_rows(path, [{**r, "fv": fm.FEATURE_VERSION} for r in rows], name)
+        return path
+
+    def test_training_can_keep_to_one_kind_of_session(self):
+        from tests.test_focus_model import fake_session
+        rng = np.random.default_rng(6)
+        self.save("20260101_000000", fake_session(rng, "old", 0.0))
+        self.save("20260102_000000", fake_collect1(rng, "new", offset=3.0, t0=5000))
+        meta = fm.train("zz-unit-test", only="collect1")
+        self.assertEqual((meta["only"], meta["n_sessions"], meta["sessions_left_out"]), ("collect1", 1, 1))
+        self.assertIn("only collect1 sessions are used", fm.format_report(meta))
+        self.assertEqual(fm.train("zz-unit-test")["only"], "collect1")          # the choice stays with the model
+        self.assertEqual(fm.train("zz-unit-test", only="collect")["per_session"]["20260101_000000"]["kind"], "collect")
+        meta = fm.train("zz-unit-test", only="all")
+        self.assertEqual((meta["only"], meta["n_sessions"], meta["sessions_left_out"]), (None, 2, 0))
+        with self.assertRaisesRegex(ValueError, "--only takes"):
+            fm.train("zz-unit-test", only="nonsense")
+
+    def test_asking_for_a_kind_nobody_recorded_says_so(self):
+        from tests.test_focus_model import fake_session
+        self.save("20260101_000000", fake_session(np.random.default_rng(7), "old", 0.0))
+        with self.assertRaisesRegex(ValueError, "no training data .* in collect1 sessions"):
+            fm.train("zz-unit-test", only="collect1")
+
+    def test_relabel_rebuilds_the_labels_from_the_saved_key_presses(self):
+        import json
+        rows, run = Session.session(self)
+        for r in rows:
+            r.update({k: 0.0 for k in fm.MODEL_FEATURES}, task=fm.STEADY_TASK, sec_in_block=0, lapse=0)
+        st.label_session(rows, [run], [st.score_run(run)])
+        want = [r["label"] for r in rows]
+        path = self.save("20260103_000000", [{**r, "label": "", "steadiness": "", "probe": ""} for r in rows])
+        with open(path[:-4] + ".task.json", "w", encoding="utf-8") as fh:
+            json.dump({"runs": [{**run, "letters": "".join(run["letters"])}]}, fh)
+        self.save("20260101_000000", [{**r, "task": "", "label": "relax"} for r in rows[:5]])   # no .task.json: skipped
+        (session, before, after, checks, _), = st.relabel("zz-unit-test")
+        self.assertEqual(session, "20260103_000000")
+        self.assertEqual(before["-"], len(rows))
+        self.assertEqual((after["steady"], after["unsteady"]), (want.count("steady"), want.count("unsteady")))
+        self.assertTrue(checks["valid"])
+        back = [r for r in fm.load_rows("zz-unit-test") if r["session"] == session]
+        self.assertEqual([r["label"] for r in back], want)
+        with open(path[:-4] + ".task.json", encoding="utf-8") as fh:
+            self.assertIn("relabelled", json.load(fh))
+
+
+class Breathe(unittest.TestCase):
+    def test_six_breaths_a_minute_is_four_seconds_in_and_six_out(self):
+        from xm20.apps import breathe as b
+        self.assertEqual(b.breath(0.0), (0.0, "in"))
+        self.assertAlmostEqual(b.breath(2.0)[0], 0.5)
+        self.assertEqual(b.breath(3.99)[1], "in")
+        full, way = b.breath(4.0)
+        self.assertAlmostEqual(full, 1.0)
+        self.assertEqual(way, "out")
+        self.assertAlmostEqual(b.breath(7.0)[0], 0.5)
+        self.assertAlmostEqual(b.breath(10.0)[0], 0.0)                 # the next breath starts
+        self.assertAlmostEqual(b.breath(6.0, rate=5.0)[0], b.breath(5.0, rate=6.0)[0])   # the same point of a 12 s breath
+
+    def test_a_break_is_logged(self):
+        import csv
+        from xm20.apps import breathe as b
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "log.csv")
+            b.log_break(4.0, 6.0, 2, 4, user="zz", path=path)
+            b.log_break(1.5, 5.5, None, None, user="zz", path=path)
+            with open(path, newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+        self.assertEqual([(r["minutes"], r["calm_before"], r["calm_after"]) for r in rows], [("4.0", "2", "4"), ("1.5", "", "")])
+
+
 if __name__ == "__main__":
     unittest.main()
