@@ -22,6 +22,10 @@ Design (reworked 2026-11-11, after reports/Forehead EEG focus literature.md)
       engage                    beta / (alpha + theta), the NASA engagement index (8 s window)
       mobility, complexity      Hjorth parameters of the 3-25 Hz signal (newest blink-free 2 s)
       muscle                    roughness of the raw signal: forehead / jaw tension (last 2 s, blinks left out)
+    Mains hum is filtered out of every sample first (stream.py, features v4, 2026-11-16), so a weak electrode
+    contact, which lets the hum in, no longer swamps the muscle feature or trips the movement check. A second is
+    not dropped because the band calls its own signal poor (it does so on any weak contact, usable or not):
+    it is dropped when the signal itself is unusable, see extract_row.
     A blink does not cost the second (since 2026-11-11, features v3): its samples are cut out of every feature.
     Dropping each second within 2 s of a blink lost about half the data at a resting blink rate, and more of
     it exactly when the mind wanders, because people blink more then.
@@ -86,12 +90,13 @@ def level_index(p):
 
 
 # ---------------------------------------------------------------- features (training == live)
-FEATURE_VERSION = 3      # 3: blinks are cut out of the features instead of dropping the seconds around them
+FEATURE_VERSION = 4      # 3: blinks are cut out of the features instead of dropping the seconds around them
+                         # 4: mains hum filtered out of the samples; the band's poorSignal no longer drops a second
 MODEL_FEATURES = ["exponent", "offset", "theta", "alpha", "beta", "engage", "mobility", "complexity", "muscle"]
 # lapse: a typing second spent in a pause (set by collect); keys: key presses in that second, typing blocks only.
 # block_t0: when the row's block started (the slow window does not reach back past it). fv: FEATURE_VERSION.
 ROW_FIELDS = (["t", "session", "block", "block_t0", "label", "task", "sec_in_block", "warmup", "artifact", "lapse",
-               "keys", "signal", "p2p", "lf", "clench", "blink", "blink_rate", "slow_clean", "attention",
+               "keys", "signal", "hum", "clip", "p2p", "lf", "clench", "blink", "blink_rate", "slow_clean", "attention",
                "meditation", "fv"] + MODEL_FEATURES)
 LABEL_FIELDS = ("session", "block", "block_t0", "label", "task", "sec_in_block", "warmup", "lapse", "keys")
 CLENCH_SPAN = 0.25
@@ -137,10 +142,14 @@ def extract_row(stream, now=None, since=None):
     row["blink"] = int(any(now - b < FAST_S + BLINK_SPAN for b in blinks))    # logged; no longer an artifact
     row["clench"] = int(any(now - c < FAST_S + CLENCH_SPAN for c in clenches))
     row["p2p"] = p2p_max(fast)
-    row["signal"] = int(latest.get("poorSignal", 200))
+    row["signal"] = int(latest.get("poorSignal", 200))        # the band's own flag: logged, not a reason to drop
+    row["hum"] = float(stream.hum())                          # mains hum being filtered out: how weak the contact is
+    row["clip"] = int(stream.clipped(now, FAST_S))            # samples at the band's limit: electrode off the skin
     # A blink does not spoil the second any more: its samples are cut out above. The second is only lost when
-    # blinks and clenches leave fewer than SLOW_CLEAN_MIN clean spectra in the whole slow window.
-    row["artifact"] = int(row["p2p"] > P2P_MAX or row["clench"] or row["signal"] >= 25 or n_clean < SLOW_CLEAN_MIN)
+    # blinks and clenches leave fewer than SLOW_CLEAN_MIN clean spectra in the whole slow window, or when the
+    # signal is unusable: a clench, a swing too large to be EEG (off the skin the noise is far above P2P_MAX),
+    # or samples at the band's limit.
+    row["artifact"] = int(row["p2p"] > P2P_MAX or row["clench"] or row["clip"] or n_clean < SLOW_CLEAN_MIN)
     row["lf"] = float(fast[-FS:].std())                       # adapt's dead-electrode check
     row["blink_rate"] = sum(1 for b in stream.blink_times if now - 60 < b <= now)   # per minute; logged, not a feature
     row["slow_clean"] = n_clean

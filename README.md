@@ -101,8 +101,20 @@ The 8 s numbers are the log-average of the 2 s spectra taken every 0.5 s that mi
 clench. Blinks are cut out rather than waited out: a second near a blink still gets its features, from the
 signal around the blink. (Until features v3 every second within 2 s of a blink was dropped, which lost about
 half the data at a resting blink rate, and more of it when the mind wanders, because people blink more then.)
-A second counts as an artifact when a clench, a big swing or poor contact falls in its 2 s window, or when
-blinks leave fewer than two clean spectra in the whole 8 s.
+A second counts as an artifact when a clench, a big swing or samples at the band's limit fall in its 2 s
+window, or when blinks leave fewer than two clean spectra in the whole 8 s.
+
+**Weak contact (features v4, 2026-11-16).** On a weak electrode contact the band picks up mains hum (50 Hz at
+about 15 times its usual size, plus 100 Hz and 150 Hz) and reports "off skin" (`poorSignal` 200, attention 0)
+every second, although the EEG underneath is still there. So every sample is passed through three narrow
+notch filters (50, 100 and 106 Hz, the last being 150 Hz as 256 Hz sampling shows it) before anything else
+sees it, and the apps judge the contact from the signal itself: **good**, **weak** (hum well above normal;
+the signal is used, but it is noisier) or **off skin** (samples at the band's limit, or nothing but large
+noise). The band's `poorSignal` is logged and no longer drops a second. `MAINS_HZ` in `xm20/stream.py` is 50;
+set it to 60 where the wall supply is 60 Hz. Collect still saves the samples unfiltered.
+On the weak contact measured on 2026-11-16 the EEG range (3-25 Hz) carried about twice its usual amplitude,
+that is, noise about as large as the EEG. Adding noise of that size to Ben's good sessions took the score on
+a new session from 70% to 56-61%, at the luck level, so on such a contact the focus reading is a weak one.
 The band's own attention and meditation scores are still logged and still the last fallback, but they are no
 longer model inputs. The blink rate over the last minute is logged too, but kept out of the model: the
 letter task suppresses blinking, so it would separate the blocks by eye behaviour rather than by focus.
@@ -120,7 +132,7 @@ a block under 80% accuracy is off task as a whole. Only the scores and the keys 
 saved, never the text. RELAX blocks are breathing with a slowly pulsing dot. All of them keep the eyes on
 the dot, so the model mostly learns the mental difference, not eye movement. Typing does add finger
 movement and a little reading-ahead, which a forehead electrode can pick up. The first 3 s of each block,
-any second with a clench, big movement or poor contact, and any typing second spent in a pause are
+any second with a clench, big movement or no skin contact, and any typing second spent in a pause are
 excluded. A row's 8 s numbers never reach back past the start of its own block.
 
 First every feature is z-scored against the session it came from, because the same person's numbers shift
@@ -198,7 +210,7 @@ name"). The drone flies on by itself; concentrating raises it and relaxing lower
 - The coloured trail behind the drone is the last minute of focus, with a mark every 15 s. The left scale names the
   four levels; the top bar shows the current level, how long it has held, and the share of time in each level.
 - The estimate updates once a second and is smoothed, so the drone answers in two to four seconds, not instantly.
-- Clench and poor-contact seconds hold the last value. The view stops while the band is disconnected or
+- Clench and off-skin seconds hold the last value. The view stops while the band is disconnected or
   still waiting for its first estimate.
 - `U` changes person, `P` pauses, `K` switches to keyboard control with the arrow keys for demos without the band.
   With `--sim`, hold Space to make the simulated brain focus.
@@ -216,7 +228,9 @@ name"). The drone flies on by itself; concentrating raises it and relaxing lower
 ## Troubleshooting
 
 - **Not connected**: band off, XNeuro still connected on the phone, or another XM20 app still open.
-- **Off skin / poor contact**: slide the band below the hairline, press for a few seconds, a damp forehead helps.
+- **Off skin**: slide the band below the hairline, press for a few seconds, a damp forehead helps.
+- **Weak contact**: the apps keep working (the mains hum is filtered out), but the focus reading is noisier.
+  A better contact is still worth having: the lower the hum number in the status line, the better.
 - **Focus app says "Too noisy"**: fewer than 20 clean seconds in the last minute. Check the contact, keep the jaw
   and forehead still. Ordinary blinking no longer counts; blinking more than about once every 2 s still does.
 - **Report says the model will not be used**: the conditions did not differ enough. Do another `collect`

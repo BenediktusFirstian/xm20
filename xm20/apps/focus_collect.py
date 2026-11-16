@@ -278,7 +278,7 @@ class CollectApp(tk.Tk):
         now = time.time()
         la = self.stream.latest
         self.es_cap = [(now, la.get("poorSignal", 200), la.get("attention", 0), la.get("meditation", 0))]
-        self.raw_cap = [s for s in list(self.stream.raw) if s[0] >= now - RAW_LEAD_S]
+        self.raw_cap = [s for s in list(self.stream.raw_in) if s[0] >= now - RAW_LEAD_S]    # unfiltered, as on_raw gets them
 
     def stop_recording(self):
         raw, es = self.raw_cap or [], self.es_cap or []
@@ -459,7 +459,8 @@ class CollectApp(tk.Tk):
             self.stream.sim_state = "relax"
         if phase == "contact":
             self.instr.config(text="Checking electrode contact")
-            self.sub.config(text="Adjust the band until the signal reads GOOD for 3 seconds.\nA little moisture on the forehead helps.")
+            self.sub.config(text="Adjust the band until the signal reads GOOD, or WEAK CONTACT, for 3 seconds.\n"
+                                 "A little moisture on the forehead helps.")
             self.draw_dot()
         elif phase == "intro":
             task = self.current_task()
@@ -548,11 +549,11 @@ class CollectApp(tk.Tk):
         s = self.stream
         now = time.time()
         el = now - self.phase_t0
-        text, col, connected, sig = connection_status(s)
+        text, col, connected, contact = connection_status(s)
         self.status.config(text=f"{text}      samples {s.samples}", fg=col)
 
         if self.phase == "contact":
-            good = connected and sig == 0
+            good = connected and contact != "off"         # a weak contact is usable: the hum is filtered out
             self.good_since = (self.good_since or now) if good else None
             held = now - self.good_since if self.good_since else 0
             self.count.config(text=f"{min(held, CONTACT_GOOD_S):.0f}/{CONTACT_GOOD_S}", fg=GREEN if good else DIM)

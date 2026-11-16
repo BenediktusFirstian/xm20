@@ -38,7 +38,7 @@ Payload codes seen:
 | Code | Size | Meaning | Rate |
 |---|---|---|---|
 | `0x80` | 2 | raw EEG sample, signed 16-bit big-endian | 256 per second |
-| `0x02` | 1 | poor-signal quality, 0 = good, 200 = off skin | 1 per second |
+| `0x02` | 1 | poor-signal quality, 0 = good, 200 = off skin. Also 200 on a weak contact that still carries a usable signal (heavy mains hum), with attention and meditation then 0; the toolkit judges contact from the raw samples instead | 1 per second |
 | `0x04` | 1 | attention 0-100 (NeuroSky eSense) | 1 per second |
 | `0x05` | 1 | meditation 0-100 (NeuroSky eSense) | 1 per second |
 | `0x83` | 24 | eight band powers, 3 bytes each, unsigned: delta, theta, low alpha, high alpha, low beta, high beta, low gamma, mid gamma | 1 per second |

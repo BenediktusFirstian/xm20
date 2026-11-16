@@ -94,13 +94,11 @@ def connection_state(stream, sim):
         return "CONNECTION LOST  no data for a few seconds, reconnecting...", RED, False
     if not stream.raw:
         return "CONNECTED  waiting for first data...", GREY, True
-    sig = stream.latest.get("poorSignal", 200)
-    if sig >= 200:
-        return "OFF SKIN  no electrode contact. Move the band onto bare forehead skin.", RED, True
-    if sig >= 50:
-        return f"POOR CONTACT  signal {sig}/200. Press the band firmly, dampen skin a little.", ORANGE, True
-    if sig > 0:
-        return f"CONNECTED  signal ok ({sig}/200)", GREEN, True
+    contact, hum = stream.contact()     # from the signal itself: the band's poorSignal reads 200 on any weak contact
+    if contact == "off":
+        return "OFF SKIN  no usable signal. Move the band onto bare forehead skin.", RED, True
+    if contact == "weak":
+        return f"WEAK CONTACT  usable: mains hum ({hum:.0f}) is filtered out, the readings are noisier.", ORANGE, True
     return "CONNECTED  signal good", GREEN, True
 
 
@@ -163,7 +161,8 @@ class Analyzer:
         f, P, n_clean = slow_spectrum(ts, v, bad)     # for the state: blinks and clenches cut out
         th, a, b = (float(P[(f >= lo) & (f < hi)].sum()) for lo, hi in
                     (BANDS["theta"], BANDS["alpha"], BANDS["beta"]))
-        m = {"t": now, "signal": s.latest.get("poorSignal", 200),
+        contact, hum = s.contact()
+        m = {"t": now, "signal": s.latest.get("poorSignal", 200), "contact": contact, "hum": hum,
              "relax": a / (b + 1e-6),                 # alpha/beta: up when calm
              "engage": b / (a + th + 1e-6),           # beta/(alpha+theta), beta to 25 Hz: up when mentally busy
              "drowsy": th / (a + b + 1e-6),           # theta against the faster rhythms; no delta (the eyes)
@@ -179,7 +178,7 @@ class Analyzer:
         if recent:
             self.sm = {k: float(np.mean([h[k] for h in recent])) for k in self.KEYS}
         sm = self.sm or {k: m[k] for k in self.KEYS}
-        if not m["skip"] and m["signal"] < 50 and s.seconds_since_clench() > 2:
+        if not m["skip"] and m["contact"] != "off" and s.seconds_since_clench() > 2:
             for k in self.KEYS:
                 self.base[k].append(sm[k])
         self._classify(m, sm, now, artifact)
@@ -191,11 +190,8 @@ class Analyzer:
         return float((value - a.mean()) / sd) if sd > 1e-9 else 0.0
 
     def _classify(self, m, sm, now, artifact):
-        sig = m["signal"]
-        if sig >= 100:
-            new, why = "no skin contact", f"signal {sig}/200: move the band onto bare forehead skin"
-        elif sig >= 50:
-            new, why = "poor contact", f"signal {sig}/200: press the band on, dampen the skin a little"
+        if m["contact"] == "off":
+            new, why = "no skin contact", "only noise is coming in: move the band onto bare forehead skin"
         elif artifact:
             new, why = "movement / muscle", "a jaw clench or big movement is swamping the EEG"
         elif now - self.t0 < WARMUP_S or len(self.base["relax"]) < 20:
@@ -377,8 +373,7 @@ def main():
                 state_txt.set_text(st.upper())
                 state_txt.set_color(STATE_COLORS.get(st, GREY))
                 why_txt.set_text(textwrap.fill(an.why, 48))
-                sig = m["signal"]
-                sig_word = "good" if sig == 0 else f"ok ({sig}/200)" if sig < 50 else f"POOR ({sig}/200)"
+                sig_word = {"good": "good", "weak": f"weak, usable (hum {m['hum']:.0f})"}.get(m["contact"], "OFF SKIN")
                 elapsed = int(now - an.t0)
                 di = stream.device_info
                 info_txt.set_text("\n".join([

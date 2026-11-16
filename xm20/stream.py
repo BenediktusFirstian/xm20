@@ -6,7 +6,9 @@ xm20_stream.py - shared live connection to the XM20 (XMind20) EEG headband.
     s.start()                   # runs Bluetooth in a background thread
     ...
     s.latest                    # dict: poorSignal, attention, meditation, 8 bands
-    s.raw                       # deque of (time, value) raw EEG samples, 256 Hz
+    s.raw                       # deque of (time, value) EEG samples, 256 Hz, mains hum filtered out
+    s.raw_in                    # the same samples exactly as the band sent them (what collect saves)
+    s.contact()                 # ("good" | "weak" | "off", hum level): electrode contact judged from the signal
     s.events                    # queue of ("clench"|"blink", time, strength)
     s.clench_level              # 0..1.5 live meter (1.0 = trigger threshold)
     s.status                    # "connecting" / "streaming" / "reconnecting" / "sim"
@@ -17,6 +19,15 @@ Detection (single forehead channel, heuristic):
   blink  = large slow deflection with little high-frequency content
 Thresholds adapt to the quiet baseline of the last ~10 s; `sensitivity`
 scales them (higher = needs a harder clench).
+
+Weak contact (2026-11-16)
+  With a weak electrode contact the band picks up mains hum: 50 Hz at about 15 times its usual size, plus
+  100 Hz and 150 Hz (which 256 Hz sampling folds down to 106 Hz). The band then reports poorSignal 200 and
+  attention 0 every second, although the EEG underneath is still there at about half the usual
+  signal-to-noise. So:
+    * every sample goes through three narrow notch filters before anything else sees it (s.raw, the blink and
+      clench detector, every feature). On a good contact they remove about 2% of the signal.
+    * contact is judged from the signal itself (contact(), below) and the band's poorSignal is only logged.
 """
 import asyncio
 import collections
@@ -33,6 +44,47 @@ NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 FS = 256
 BANDS = ["delta", "theta", "lowAlpha", "highAlpha", "lowBeta", "highBeta", "lowGamma", "midGamma"]
 BLINK_SPAN = 0.3            # a blink spoils about this much signal on each side of its detection
+MAINS_HZ = 50.0             # the wall supply here; 60 in the Americas
+NOTCH_Q = 12.0              # each notch is about f/Q wide (4 Hz at 50 Hz) and settles in under 0.1 s
+CLIP = 2040                 # the band's samples stop at -2048 / 2047: at the limit the electrode is floating
+# contact(), from the last CONTACT_S seconds. Measured on Ben's recordings: quiet amplitude about 20 on a good
+# contact, 45-50 on the weak one, 220-600 off the skin; hum 6-8 good, 50-150 weak, 140-210 off the skin.
+CONTACT_S = 3.0
+OFF_AMP = 150.0             # median 125 ms amplitude above this for CONTACT_S: no skin contact, only noise
+FLAT_AMP = 0.5              # ... below this: a dead line
+WEAK_HUM = 30.0             # hum above this: the contact is weak (the signal is used, but it is noisier)
+
+
+def notch_frequencies(mains=MAINS_HZ, fs=None):
+    """Mains and its 2nd and 3rd harmonic as the sampled signal shows them: a tone above half the sample rate
+    folds back (150 Hz appears at 256 - 150 = 106 Hz)."""
+    fs = fs or FS
+    out = []
+    for k in (1, 2, 3):
+        f = (mains * k) % fs
+        f = fs - f if f > fs / 2 else f
+        if 25.0 < f < fs / 2 - 2:          # never notch inside the 3-25 Hz EEG range
+            out.append(f)
+    return out
+
+
+class Notch:
+    """One narrow band-stop filter (a biquad), fed a sample at a time."""
+
+    def __init__(self, f0, q=NOTCH_Q, fs=None):
+        w = 2 * math.pi * f0 / (fs or FS)
+        alpha = math.sin(w) / (2 * q)
+        a0 = 1 + alpha
+        self.b0, self.b1, self.b2 = 1 / a0, -2 * math.cos(w) / a0, 1 / a0
+        self.a1, self.a2 = -2 * math.cos(w) / a0, (1 - alpha) / a0
+        self.x1 = self.x2 = self.y1 = self.y2 = None
+
+    def step(self, x):
+        if self.x1 is None:                # start settled at the first sample's level: no switch-on swing
+            self.x1 = self.x2 = self.y1 = self.y2 = x
+        y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2
+        self.x2, self.x1, self.y2, self.y1 = self.x1, x, self.y1, y
+        return y
 
 
 class ThinkGear:
@@ -103,7 +155,13 @@ class XM20Stream:
         self.sim_clench_every = (10.0, 20.0)   # simulation only: seconds between fake clenches (Flappy wants more)
         self.address = address
         self.sensitivity = sensitivity
-        self.raw = collections.deque(maxlen=FS * 60)
+        self.raw = collections.deque(maxlen=FS * 60)       # hum filtered out
+        self.raw_in = collections.deque(maxlen=FS * 60)    # as the band sent it
+        self._notches = [Notch(f) for f in notch_frequencies()]
+        self._hum_sq = 0.0
+        self._hum = collections.deque(maxlen=int(CONTACT_S * 8))    # hum size of each 125 ms chunk
+        self._amp = collections.deque(maxlen=int(CONTACT_S * 8))    # amplitude of each 125 ms chunk
+        self.clip_times = collections.deque(maxlen=200)             # samples at the band's limit
         self.esense = collections.deque(maxlen=1800)
         self.latest: dict = {}
         self.events: "queue.Queue[tuple]" = queue.Queue()
@@ -150,6 +208,29 @@ class XM20Stream:
         return ([(b - BLINK_SPAN, b + BLINK_SPAN) for b in list(self.blink_times) if now - back < b <= now]
                 + [(c - 0.15, c + 0.1) for c in list(self.clench_times) if now - back < c <= now])
 
+    def hum(self):
+        """Size of the mains hum the filters are taking out (median over the last CONTACT_S seconds), in counts."""
+        return _median(self._hum) if self._hum else 0.0
+
+    def clipped(self, now, back):
+        """True if a sample hit the band's limit in the last `back` seconds."""
+        return any(now - back < c <= now for c in list(self.clip_times))
+
+    def contact(self, now=None):
+        """("good" | "weak" | "off", hum): electrode contact judged from the signal, not from the band's
+        poorSignal (which reads 200 = off skin on a contact that still carries a usable signal).
+          off  : samples at the band's limit, or nothing but large noise, or a dead line
+          weak : mains hum well above normal; the hum is filtered out and the signal is used, but it is noisier
+          good : otherwise"""
+        hum = self.hum()
+        if len(self._amp) < 8:
+            return "off", hum
+        now = now or (self.raw[-1][0] if self.raw else time.time())
+        amp = _median(self._amp)
+        if self.clipped(now, CONTACT_S) or amp >= OFF_AMP or amp < FLAT_AMP:
+            return "off", hum
+        return ("weak" if hum >= WEAK_HUM else "good"), hum
+
     def quiet_levels(self):
         """(median quiet roughness, median quiet amplitude) learned so far, or (None, None)."""
         if len(self._hf_base) < 8:
@@ -173,9 +254,17 @@ class XM20Stream:
 
     # ------------------------------------------------------------ data in
     def _on_raw(self, t, v):
+        """v: the sample as the band sent it. on_raw_cb gets it unchanged; everything else gets it filtered."""
         self.samples += 1
-        self.raw.append((t, v))
-        self._detect(t, v)
+        self.raw_in.append((t, v))
+        if abs(v) >= CLIP:
+            self.clip_times.append(t)
+        x = v
+        for n in self._notches:
+            x = n.step(x)
+        self._hum_sq += (v - x) ** 2
+        self.raw.append((t, x))
+        self._detect(t, x)
         if self.on_raw_cb:
             self.on_raw_cb(t, v)
 
@@ -196,6 +285,9 @@ class XM20Stream:
         lf = math.sqrt(sum((x - mean) ** 2 for x in c) / len(c))             # amplitude
         hf = math.sqrt(sum((c[i] - c[i - 1]) ** 2 for i in range(1, len(c))) / (len(c) - 1))  # roughness
         self.last_hf, self.last_lf = hf, lf
+        self._hum.append(math.sqrt(self._hum_sq / len(c)))
+        self._hum_sq = 0.0
+        self._amp.append(lf)
         hf_base = _median(self._hf_base) if len(self._hf_base) >= 8 else None
         lf_base = _median(self._lf_base) if len(self._lf_base) >= 8 else None
         if hf_base is None:

@@ -20,18 +20,18 @@ except ImportError:  # not Windows
 
 
 def connection_status(stream):
-    """(text, colour, connected, signal) for a one-line status label."""
-    sig = stream.latest.get("poorSignal", 200)
+    """(text, colour, connected, contact) for a one-line status label. contact is "good", "weak" or "off",
+    judged from the signal itself (stream.contact), not from the band's poorSignal: on a weak contact the band
+    says "off skin" although the signal, with the mains hum filtered out, is still usable."""
     connected = stream.status in ("streaming", "sim") and bool(stream.raw) and time.time() - stream.raw[-1][0] < 3
+    contact, hum = stream.contact()
     if not connected:
-        return f"NOT CONNECTED   {stream.status}", RED, False, sig
-    if sig >= 200:
-        return "OFF SKIN   no electrode contact", RED, True, sig
-    if sig >= 50:
-        return f"POOR CONTACT   signal {sig}/200", ORANGE, True, sig
-    if sig > 0:
-        return f"signal ok ({sig})", ORANGE, True, sig
-    return "signal GOOD", GREEN, True, sig
+        return f"NOT CONNECTED   {stream.status}", RED, False, contact
+    if contact == "off":
+        return "OFF SKIN   no usable signal", RED, True, contact
+    if contact == "weak":
+        return f"WEAK CONTACT   usable, hum {hum:.0f} filtered out", ORANGE, True, contact
+    return "signal GOOD", GREEN, True, contact
 
 
 def mmss(seconds):

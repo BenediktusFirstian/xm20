@@ -379,5 +379,69 @@ class LiveLevels(unittest.TestCase):
         self.assertEqual(self.clf.level, "focused")
 
 
+class WeakContact(unittest.TestCase):
+    """A weak electrode contact lets mains hum in and makes the band report poorSignal 200. The hum is filtered
+    out of every sample and the contact is judged from the signal itself."""
+
+    def stream(self, hum=0.0, noise=12.0, seconds=12, clip_at=None, sig=200):
+        rng = random.Random(3)
+        s = XM20Stream(sim=True)
+        s.latest.update(poorSignal=sig, attention=0, meditation=0)
+        for n in range(int(seconds * FS)):
+            t = 1000.0 + n / FS
+            v = (25 * math.sin(2 * math.pi * 10 * t) + rng.gauss(0, noise)
+                 + hum * math.sin(2 * math.pi * 50 * t) + 0.2 * hum * math.sin(2 * math.pi * 100 * t))
+            if clip_at is not None and abs(t - clip_at) < 0.01:
+                v = 2047
+            s._on_raw(t, int(max(-2048, min(2047, v))))
+        return s, 1000.0 + seconds
+
+    def test_notch_frequencies_fold_the_third_harmonic_and_stay_out_of_the_eeg_range(self):
+        from xm20.stream import notch_frequencies
+        self.assertEqual(notch_frequencies(50.0, 256), [50.0, 100.0, 106.0])
+        self.assertTrue(all(f > 25 for f in notch_frequencies(60.0, 256)))
+
+    def test_hum_is_removed_and_the_eeg_range_is_untouched(self):
+        clean, _ = self.stream(hum=0.0)
+        hummy, _ = self.stream(hum=160.0)                  # the same noise and alpha, plus hum 6 times as large
+        a = np.array([v for _, v in list(clean.raw)[-4 * FS:]])
+        b = np.array([v for _, v in list(hummy.raw)[-4 * FS:]])
+        raw_in = np.array([v for _, v in list(hummy.raw_in)[-4 * FS:]])
+        self.assertGreater(raw_in.std(), 100)              # what the band sent is mostly hum
+        self.assertLess(abs(b.std() / a.std() - 1), 0.1)   # what the apps see is not
+        f, A = ft.spectrum(a)
+        _, B = ft.spectrum(b)
+        eeg = (f >= 3) & (f <= 25)
+        self.assertLess(abs(B[eeg].sum() / A[eeg].sum() - 1), 0.05)
+
+    def test_contact_is_judged_from_the_signal_not_the_bands_flag(self):
+        good, t = self.stream(hum=5.0, sig=0)
+        self.assertEqual(good.contact(t)[0], "good")
+        weak, t = self.stream(hum=160.0, sig=200)          # the band says "off skin"
+        state, hum = weak.contact(t)
+        self.assertEqual(state, "weak")
+        self.assertGreater(hum, 80)
+        row = fm.extract_row(weak, t)
+        self.assertEqual(row["signal"], 200)               # still logged
+        self.assertFalse(row["artifact"])                  # but the second is used
+        off, t = self.stream(hum=160.0, noise=400.0, sig=200)     # nothing but large noise
+        self.assertEqual(off.contact(t)[0], "off")
+        self.assertTrue(fm.extract_row(off, t)["artifact"])
+
+    def test_samples_at_the_bands_limit_spoil_the_second(self):
+        s, t = self.stream(hum=5.0, clip_at=1011.5, sig=0)
+        self.assertEqual(s.contact(t)[0], "off")
+        row = fm.extract_row(s, t)
+        self.assertTrue(row["clip"] and row["artifact"])
+
+    def test_weak_contact_features_match_the_clean_ones(self):
+        clean, t = self.stream(hum=0.0)
+        hummy, _ = self.stream(hum=160.0)
+        a, b = fm.extract_row(clean, t), fm.extract_row(hummy, t)
+        for k in ("theta", "alpha", "beta", "engage", "exponent"):
+            self.assertAlmostEqual(a[k], b[k], delta=0.05, msg=k)
+        self.assertAlmostEqual(a["muscle"], b["muscle"], delta=0.1)     # unfiltered, the hum is all "muscle"
+
+
 if __name__ == "__main__":
     unittest.main()
