@@ -15,7 +15,7 @@ Live use      : clf = FocusClassifier(user)
     python xm20.py report [user]     # print the saved model's report
     python xm20.py models            # users with data and models
 
-Design (reworked 2026-11-11, after reports/Forehead EEG focus literature.md)
+Design (reworked 2026-11-11, after documentation/reports/Forehead EEG focus literature.md)
   * 9 features a second (MODEL_FEATURES), all from 3-25 Hz except an explicit muscle term, because at the
     forehead the signal below 3 Hz is mostly the eyes and above 20-25 Hz mostly forehead and jaw muscle:
       exponent, offset          1/f slope and level of the spectrum (8 s window)

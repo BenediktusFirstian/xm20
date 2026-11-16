@@ -7,7 +7,7 @@ collect's FOCUS task against RELAX breathing. It trains the same SVM, on all of 
   python xm20.py collect1 --practice           # practise first even if this name has done collect1 before
   python xm20.py collect1 --sim --auto simtest --runs 2 --run-s 60 --probe-s 20    # headless test
 
-Why (reports/Focus and unfocus labelling methods.md): collect's two classes are two different things to do, so
+Why (documentation/reports/Focus and unfocus labelling methods.md): collect's two classes are two different things to do, so
 its model learns "on a task" against "resting". Here both classes come from the same task, with the same
 screen, eyes and hands, and only how well it is going differs.
 

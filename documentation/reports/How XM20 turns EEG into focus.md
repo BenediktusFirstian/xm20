@@ -25,11 +25,11 @@ remove mean → Hann window → FFT of 2 s = 512 samples → power per 0.5 Hz
 
 ## 1. How the data gets in
 
-Code: [xm20/stream.py](../xm20/stream.py)
+Code: [xm20/stream.py](../../xm20/stream.py)
 
 The band has one dry electrode on your forehead. It measures a tiny voltage, the sum of electrical activity from
 millions of neurons under it, and sends it over Bluetooth as NeuroSky "ThinkGear" packets (format in
-[docs/DEVICE.md](../docs/DEVICE.md)).
+[DEVICE.md](../DEVICE.md)).
 
 - **Raw EEG: 256 numbers per second.** Each is a voltage reading in uncalibrated ADC units ("counts"). The stream keeps
   the last 60 s with timestamps in `stream.raw`.
@@ -51,8 +51,8 @@ contact:
 
 ## 2. The Fourier transform
 
-Code: `spectrum()` in [xm20/features.py](../xm20/features.py); the viewer has its own band shares,
-`rel_bands()` in [xm20/apps/viewer.py](../xm20/apps/viewer.py).
+Code: `spectrum()` in [xm20/features.py](../../xm20/features.py); the viewer has its own band shares,
+`rel_bands()` in [xm20/apps/viewer.py](../../xm20/apps/viewer.py).
 
 The raw line looks like noise, but any signal can be written as a sum of sine waves of different frequencies. The
 Fourier transform answers one question: how much of each frequency is in this stretch of signal?
@@ -113,7 +113,7 @@ values.
 | Beta  | 13–30 Hz | Active thinking, alertness, concentration    | Its upper part overlaps forehead and jaw muscle                                                |
 | Gamma | 30–45 Hz | Fast processing                              | At the forehead this is mostly muscle, not brain                                               |
 
-The viewer combines the bands into ratios (`Analyzer.step()` in [xm20/apps/viewer.py](../xm20/apps/viewer.py)),
+The viewer combines the bands into ratios (`Analyzer.step()` in [xm20/apps/viewer.py](../../xm20/apps/viewer.py)),
 because a ratio shows which way the balance tips:
 
 - **`engage` = β/(α+θ):** the "engagement index" from NASA's 1990s adaptive-automation work (Pope et al. 1995). It
@@ -134,7 +134,7 @@ mean different things.
 
 ### The viewer: rules, no model
 
-Code: `Analyzer` in [xm20/apps/viewer.py](../xm20/apps/viewer.py)
+Code: `Analyzer` in [xm20/apps/viewer.py](../../xm20/apps/viewer.py)
 
 The viewer uses no person's data. It compares you only with yourself, earlier in the same session.
 
@@ -159,13 +159,13 @@ relative: if you concentrate for the whole session, that becomes "normal" and th
 
 ### Focus, drone and adapt: the focus classifier
 
-Code: `extract_row()` and `FocusClassifier` in [xm20/focus_model.py](../xm20/focus_model.py); used by
-[focus.py](../xm20/apps/focus.py), [drone.py](../xm20/apps/drone.py) and [adapt.py](../xm20/apps/adapt.py), all with
+Code: `extract_row()` and `FocusClassifier` in [xm20/focus_model.py](../../xm20/focus_model.py); used by
+[focus.py](../../xm20/apps/focus.py), [drone.py](../../xm20/apps/drone.py) and [adapt.py](../../xm20/apps/adapt.py), all with
 the default settings.
 
 **Features.** Since 2026-11-11 the focus apps leave the eye band (below 3 Hz) and the muscle band (above 25 Hz) out
 of the EEG features, following the caveats in the table above, and measure muscle once, on purpose. Every second,
-`extract_row` makes nine numbers (code in [xm20/features.py](../xm20/features.py)):
+`extract_row` makes nine numbers (code in [xm20/features.py](../../xm20/features.py)):
 
 - **From the last 8 s,** as the log-average of the 2 s spectra taken every 0.5 s that miss every detected blink and
   clench (a log-average, not a median, because a median's level shifts with how many spectra went into it, and
@@ -202,7 +202,7 @@ the raw signal through the new code instead of needing the sessions collected ag
    constant), so a state held for a long time slowly drifts towards the middle. The model is used only if it scored
    at least 60% and did not lose to the band's own attention score in validation; from the second session on, that
    score comes from a whole session held out. The first SVM version, before the rework, is kept for reading in
-   [xm20/svm.py](../xm20/svm.py); on the morning of 2026-11-11 an L1 logistic regression briefly replaced it.
+   [xm20/svm.py](../../xm20/svm.py); on the morning of 2026-11-11 an L1 logistic regression briefly replaced it.
 2. **The shared "user" model,** pooled from everyone's `collect` sessions, when you have no usable model of your own.
 3. **The band's attention score ÷ 100,** when there is neither.
 

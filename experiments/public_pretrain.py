@@ -32,7 +32,7 @@ from xm20.stream import FS, XM20Stream                  # noqa: E402
 PUBLIC_DIR = os.path.join(ROOT, "data", "public", "eegmat")
 CACHE = os.path.join(ROOT, "data", "public", "eegmat_features.npz")
 CHANNEL = "FP1"
-# The band's samples are ADC counts. NeuroSky's TGAM scale is 0.22 uV a count (docs/DEVICE.md, unverified for this
+# The band's samples are ADC counts. NeuroSky's TGAM scale is 0.22 uV a count (documentation/DEVICE.md, unverified for this
 # band). Only the blink / clench detector's fixed floors care: every model feature is a log or a ratio, and the
 # per-session z-score removes a constant factor.
 COUNTS_PER_UV = 1.0 / 0.2197

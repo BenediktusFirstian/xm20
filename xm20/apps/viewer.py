@@ -373,7 +373,8 @@ def main():
                 state_txt.set_text(st.upper())
                 state_txt.set_color(STATE_COLORS.get(st, GREY))
                 why_txt.set_text(textwrap.fill(an.why, 48))
-                sig_word = {"good": "good", "weak": f"weak, usable (hum {m['hum']:.0f})"}.get(m["contact"], "OFF SKIN")
+                sig_word = {"good": f"good (hum {m['hum']:.0f})",
+                            "weak": f"weak, usable (hum {m['hum']:.0f})"}.get(m["contact"], "OFF SKIN")
                 elapsed = int(now - an.t0)
                 di = stream.device_info
                 info_txt.set_text("\n".join([
@@ -383,6 +384,7 @@ def main():
                     f"Engagement   {m['engage']:5.2f}   beta/(alpha+theta)",
                     "",
                     "Band's own scores",
+                    f"Signal flag  {m['signal']:>5}   0 = good, 200 = off skin",    # its scores stay 0 until this is 0
                     f"Attention    {stream.latest.get('attention', 0):>5}",
                     f"Meditation   {stream.latest.get('meditation', 0):>5}",
                     "",

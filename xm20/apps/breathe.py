@@ -9,7 +9,7 @@ xm20.py breathe - a paced breathing break. No band needed.
 A dot grows while you breathe in (4 s) and shrinks while you breathe out (6 s): six breaths a minute. Before
 and after, one key press rates how calm you feel (1 to 5). Esc ends early.
 
-Why six a minute (reports/Entrainment and vehicle sleep.md): at about that rate the breath falls in step with
+Why six a minute (documentation/reports/Entrainment and vehicle sleep.md): at about that rate the breath falls in step with
 the body's own blood-pressure rhythm, and heart rate swings widely with each breath. It is the one kind of
 "frequency matching" in that report that holds up: strong evidence for the body's response, moderate for
 feeling less stressed, thin for sleep, and none found for focus afterwards. So this promises calm, not focus.

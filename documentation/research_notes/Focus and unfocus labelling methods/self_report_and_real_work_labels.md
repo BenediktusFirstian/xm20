@@ -1,6 +1,6 @@
 # Self-report and real-work labels for "focused" vs "unfocused" (thought probes, experience sampling, self-caught reports, naturalistic labelling)
 
-Scope and reading notes. Written 2026-11-16. Not repeated here: the content of `research_notes/Forehead EEG focus literature/models_labels_drift.md` Q1 (Jin 2019/2020, Dhindsa 2019, Dong 2021, Kawashima & Kumano 2017, Zhang 2021 accuracies and the task-vs-rest confound); those papers appear below only for details that note did not hold (probe wording, pre-probe window, probe counts, base rates).
+Scope and reading notes. Written 2026-11-16. Not repeated here: the content of `documentation/research_notes/Forehead EEG focus literature/models_labels_drift.md` Q1 (Jin 2019/2020, Dhindsa 2019, Dong 2021, Kawashima & Kumano 2017, Zhang 2021 accuracies and the task-vs-rest confound); those papers appear below only for details that note did not hold (probe wording, pre-probe window, probe counts, base rates).
 
 Source-depth tags used on every finding:
 - **[full text]** = I read the paper's own text (PMC/Europe PMC XML or the PDF).

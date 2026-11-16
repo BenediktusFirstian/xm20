@@ -2,7 +2,7 @@
 xm20/steady.py - the logic of the collect1 task (no window, no band): the letter sequence, which key press
 belongs to which letter, the steadiness trace, the label of each second and the checks on those labels.
 
-The task (reports/Focus and unfocus labelling methods.md): one letter a second fades into the next at the dot;
+The task (documentation/reports/Focus and unfocus labelling methods.md): one letter a second fades into the next at the dot;
 press SPACE for every letter except the target, hold back on the target. Both training classes come from this
 one task, so the screen, the eyes and the hands are the same in both:
 
