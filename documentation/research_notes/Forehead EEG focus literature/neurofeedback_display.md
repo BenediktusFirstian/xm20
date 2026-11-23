@@ -1,6 +1,6 @@
 # Attention neurofeedback with consumer / single-channel frontal EEG, and the design of the feedback display (drone app)
 
-Scope note for the report writer: every "Drone change" line is an inference that maps a finding onto `xm20\apps\drone.py` (pygame viewer; altitude = EMA-smoothed per-second focus probability, ~2-4 s lag plus a ~1 s spring, four levels with hysteresis/dwell, 60 s trail, time-in-level shares, clench/blink/poor-contact seconds hold the last value; no threshold, no blocks, no transfer, no sham). Items marked UNVERIFIED were seen only in secondary citations or could not be checked against the primary paper.
+Scope note for the report writer: every "Drone change" line is an inference that maps a finding onto `xm20/apps/drone.py` (pygame viewer; altitude = EMA-smoothed per-second focus probability, ~2-4 s lag plus a ~1 s spring, four levels with hysteresis/dwell, 60 s trail, time-in-level shares, clench/blink/poor-contact seconds hold the last value; no threshold, no blocks, no transfer, no sham). Items marked UNVERIFIED were seen only in secondary citations or could not be checked against the primary paper.
 
 ## 1. Does attention neurofeedback work (TBR, SMR, beta, engagement index, alpha), and what does the sham-controlled evidence mean for a hobbyist single-channel device?
 

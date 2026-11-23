@@ -8,11 +8,23 @@ clench-controlled game.
 
 Everything runs on Windows, macOS or Linux with Python 3.11+. Nothing is sent anywhere; all data stays in `data/`.
 
+New here? [guide.md](guide.md) is the short version: how to run it and what each file is for.
+
 ## Install
 
 ```bash
 pip install -r requirements.txt
 ```
+
+That is enough to run everything as `python xm20.py <command>` from the repository root, which is how this README
+writes every command. To get an `xm20` command that works from any folder, install the project itself instead
+(editable, because the toolkit keeps `data/` and `models/` next to the code):
+
+```bash
+pip install -e .
+```
+
+After that `xm20 focus` is the same as `python xm20.py focus`.
 
 On Windows, Smart App Control blocks the unsigned Bluetooth library that `bleak` needs. If `python xm20.py scan`
 fails with "Application Control policy has blocked this file", Smart App Control has to be off.
@@ -69,8 +81,11 @@ Every app accepts `--sim` for synthetic data without the band, and `--user NAME`
 ## How the pieces fit
 
 ```
-xm20.py                 entry point (python xm20.py <command>)
+xm20.py                 entry point (python xm20.py <command>), a thin wrapper around xm20/cli.py
+pyproject.toml          project metadata and the `xm20` command for `pip install -e .`
+requirements.txt        the dependencies (pyproject.toml reads them from here)
 xm20/
+  cli.py                the command line: which command starts which app
   stream.py             Bluetooth connection in a background thread, auto-reconnect, ThinkGear parser,
                         clench / blink detection with adaptive thresholds, simulation mode
   features.py           signal maths: spectra, 1/f fit, periodic band power, Hjorth, muscle
@@ -86,6 +101,8 @@ xm20/
   screen.py             adapt's screen warmth: gamma ramp per display, gradual fades, backup and guaranteed reset
   paths.py              where data/ and models/ live
   apps/                 focus_collect, focus_collect1, breathe, focus, viewer, flappy, drone, adapt, scan
+tests/                  unit tests, no band needed (python -m unittest discover tests)
+experiments/            one-off studies behind the numbers in documentation/ (public data, short calibration)
 launchers/              double-click .bat files (Windows)
 sounds/                 optional WAVs for adapt (e.g. rain.wav; set it as the low_focus sound in adapt's CONFIG)
 documentation/          everything that is not code: three summaries (basics, ML in EEG, usage cases), the full
@@ -280,6 +297,24 @@ name"). The drone flies on by itself; concentrating raises it and relaxing lower
   still waiting for its first estimate.
 - `U` changes person, `P` pauses, `K` switches to keyboard control with the arrow keys for demos without the band.
   With `--sim`, hold Space to make the simulated brain focus.
+
+## Development
+
+```bash
+pip install -e .
+python -m unittest discover tests
+```
+
+The tests need no band and take about a minute. They cover the signal maths, the focus model
+and its validation, collect's and collect1's labelling, and adapt's state machine, screen and sound. Every app
+also runs without the band with `--sim`, which is the quickest way to see a change working.
+
+- The version is `__version__` in `xm20/__init__.py`; `xm20 --version` prints it.
+- Raise `FEATURE_VERSION` in `xm20/focus_model.py` whenever the feature rows change. Saved models built on older
+  features are then ignored until `train` replays the raw EEG and rebuilds them.
+- `data/` and `models/` hold people's recordings and are git-ignored. Keep them out of commits.
+- The scripts in `experiments/` download nothing by themselves; each one's docstring says which public file
+  to put where under `data/public/`.
 
 ## Honest limits
 

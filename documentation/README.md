@@ -12,6 +12,10 @@ install and run the toolkit is in the [README](../README.md) one level up.
 | 2 | [ML in EEG](2%20ML%20in%20EEG.md) | Why EEG is hard for machine learning, the features and the model, how to test honestly, what "focus" is being taught, and what our own tests showed |
 | 3 | [Usage cases](3%20Usage%20cases.md) | What research says about each use: a focus display, feedback training, an adapting room, clench control, breathing, "focus frequencies", sleepiness |
 
+For learning the field itself, [BCI-ML Study Book.pdf](BCI-ML%20Study%20Book.pdf) (2026-11-19, 77 pages) expands an
+earlier study guide (`BCI-ML-Guide.md`, not in this repository) into chapters with worked examples, figures, exercises
+with answers, and a chapter mapping it all onto the XM20 code.
+
 ## The research in ten lines
 
 1. The band is one dry forehead electrode that streams raw EEG at 256 samples a second, with no pairing.
