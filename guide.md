@@ -26,13 +26,13 @@ pip install -r requirements.txt
 
 ## Run it
 
-Every command has the same shape:
+The apps open a window and all have the same shape:
 
 ```bash
 python xm20.py <command>
 ```
 
-Run `python xm20.py` alone to list the commands. On Windows you can also double-click a file in `launchers/`.
+Run `python xm20.py` alone to list them. On Windows you can also double-click a file in `launchers/`.
 
 Only one app can use the band at a time, so close one window before starting the next. Close the XNeuro phone
 app too, because it holds the band's connection.
@@ -41,29 +41,47 @@ app too, because it holds the band's connection.
 
 | Step | Command | What happens |
 |---|---|---|
-| 1 | `python xm20.py scan` | Optional. Checks that the band is visible, as `XMind20`. |
+| 1 | `python xm20.py viewer` | Connects the band and shows its signal. Close it when the signal reads good. |
 | 2 | `python xm20.py collect` | About 5 minutes. You type your name and do focus and relax blocks, then your focus model is trained. |
 | 3 | `python xm20.py focus` | Shows your live focus level. |
 
 Repeat step 2 on another day or two. The model usually becomes reliable after two or three sessions.
 
-### All the commands
+### Connecting a band
+
+There is no address to type and nothing to pair. Run the viewer and it connects by itself:
+
+- The band you used last is saved and connects whenever it is in range.
+- With no saved band, or when the saved one does not show up within 6 seconds, the nearest band connects and
+  is saved instead. This is how a new band is added.
+- Press `N` in the viewer to switch to another band in range at once.
+
+The other apps connect to the same saved band.
+
+### The apps: `python xm20.py <command>`
 
 | Command | What it does | Needs the band |
 |---|---|---|
-| `scan` | Looks for the band over Bluetooth | yes |
-| `viewer` | Live EEG graph and brainwave bands | yes |
+| `viewer` | Live EEG graph and brainwave bands; connects and switches bands | yes |
 | `collect` | Calibration: focus and relax blocks, about 5 minutes | yes |
 | `collect1` | A longer calibration inside one letter task, about 22 minutes | yes |
 | `focus` | Live focus level | yes |
 | `drone` | Your focus drawn as a drone's height | yes |
-| `flappy` | Flappy Bird, played by clenching your jaw | yes |
 | `adapt` | Warms the screen and changes the sound when focus stays low | yes |
+| `flappy` | Flappy Bird, played by clenching your jaw | yes |
 | `breathe` | A 4-minute paced breathing break | no |
-| `train` | Retrains your focus model from saved sessions | no |
-| `relabel` | Works out the `collect1` labels again after a rule change | no |
-| `report` | Prints your model's report | no |
-| `models` | Lists users and their models | no |
+
+### The tools: `python tools.py <command>`
+
+These print to the terminal and need no band, except `scan`.
+
+| Command | What it does |
+|---|---|
+| `train` | Retrains your focus model from saved sessions |
+| `report` | Prints your model's report |
+| `models` | Lists users and their models |
+| `relabel` | Works out the `collect1` labels again after a rule change |
+| `scan` | Lists every Bluetooth device in range, for troubleshooting |
 
 Try it without the band:
 
@@ -74,14 +92,15 @@ python xm20.py viewer --sim
 ## The files
 
 ```
-xm20.py              start here: python xm20.py <command>
+xm20.py              start here, the apps: python xm20.py <command>
+tools.py             the terminal tools: python tools.py <command>
 guide.md             this guide
 README.md            the full manual
 requirements.txt     the libraries to install
 pyproject.toml       project settings, used by pip install -e .
 
 xm20/                the code
-  cli.py             matches each command to its app
+  cli.py             matches each command to its app or tool
   stream.py          talks to the band over Bluetooth; finds blinks and clenches
   features.py        the signal maths: turns raw EEG into numbers
   focus_model.py     the focus model: training, testing, live levels
@@ -128,6 +147,8 @@ This needs no band and takes about a minute.
 | Problem | What to do |
 |---|---|
 | Not connected | Switch the band on, close the XNeuro phone app, and close any other XM20 window. |
+| Bluetooth error | Switch the computer's Bluetooth on. |
+| The wrong band connects | Open the viewer and press `N` to switch to the other band. |
 | Off skin | Slide the band below the hairline and press it for a few seconds. A damp forehead helps. |
 | "Too noisy" | Keep your jaw and forehead still, and check the contact. |
 | The model will not be used | Do another `collect` session, with your eyes on the dot and your face still. |

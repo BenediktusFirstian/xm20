@@ -446,7 +446,7 @@ def relabel(user):
     """Work out the labels of every collect1 session of this user again, from the letters, key presses and
     answers saved in its .task.json, with the rules as they are now in this file. The rows' features are not
     touched. Returns [(session, labels before, labels after, checks, scored)], the label counts as Counters with
-    "-" for unused seconds. Retrain afterwards (xm20.py train)."""
+    "-" for unused seconds. Retrain afterwards (tools.py train)."""
     from . import focus_model as fm
     fm.load_rows(user)                              # brings every session's features up to date first
     out = []
@@ -470,12 +470,12 @@ def relabel(user):
 
 
 def cli(argv=None):
-    """python xm20.py relabel [user]"""
+    """python tools.py relabel [user]"""
     from . import focus_model as fm
     argv = sys.argv[1:] if argv is None else list(argv)
     user = argv[0] if argv else fm.current_user()
     if not user:
-        sys.exit("no current user: pass a name, e.g.  python xm20.py relabel alice")
+        sys.exit("no current user: pass a name, e.g.  python tools.py relabel alice")
     done = relabel(user)
     if not done:
         print(f"{user} has no collect1 sessions to relabel")
@@ -485,4 +485,4 @@ def cli(argv=None):
             return f"{c['steady']} steady / {c['unsteady']} unsteady / {c['-']} unused"
         print(f"session {session}: was {count(before)}, now {count(after)}")
         print(checks_text(checks, scored) + "\n")
-    print(f"Labels rewritten. Retrain with:  python xm20.py train {user}")
+    print(f"Labels rewritten. Retrain with:  python tools.py train {user}")

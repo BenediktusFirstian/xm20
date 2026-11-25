@@ -32,15 +32,24 @@ Weak contact (2026-11-16)
 import asyncio
 import collections
 import math
+import os
 import queue
 import random
 import threading
 import time
 
-ADDRESS = "D0:11:22:33:44:55"
+from .paths import DATA_DIR
+
 NAME = "XMind20"
 NUS_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+# Which band: no address is written in the code. The band that streamed last is remembered in BAND_FILE and
+# taken again when it is in range; otherwise the nearest band in range is taken and remembered instead. Delete
+# the file to forget it.
+BAND_FILE = os.path.join(DATA_DIR, "band.txt")
+KNOWN_WAIT_S = 6.0          # how long to look for the remembered band before taking another one in range
+SCAN_S = 8.0                # with no remembered band: how long one search lasts
+GATHER_S = 1.5              # ... and how long to keep listening after the first band shows, to take the nearest
 FS = 256
 BANDS = ["delta", "theta", "lowAlpha", "highAlpha", "lowBeta", "highBeta", "lowGamma", "midGamma"]
 BLINK_SPAN = 0.3            # a blink spoils about this much signal on each side of its detection
@@ -66,6 +75,55 @@ def notch_frequencies(mains=MAINS_HZ, fs=None):
         if 25.0 < f < fs / 2 - 2:          # never notch inside the 3-25 Hz EEG range
             out.append(f)
     return out
+
+
+def remembered_band():
+    """Address of the band that streamed last, or None."""
+    try:
+        with open(BAND_FILE, encoding="utf-8") as fh:
+            return fh.read().strip() or None
+    except OSError:
+        return None
+
+
+def remember_band(address):
+    try:
+        os.makedirs(os.path.dirname(BAND_FILE), exist_ok=True)
+        with open(BAND_FILE, "w", encoding="utf-8") as fh:
+            fh.write(address)
+    except OSError:
+        pass                               # not being able to remember it only costs a search next time
+
+
+def forget_band():
+    try:
+        os.remove(BAND_FILE)
+    except OSError:
+        pass
+
+
+def looks_like_band(name, service_uuids):
+    """(is it a candidate, does it carry the band's name). The name is the sure sign; the Nordic UART service
+    alone is shared with other gadgets, so a nameless device with it is only taken when no named one is in range."""
+    named = (name or "").lower().startswith(NAME.lower())
+    return named or NUS_SERVICE in [u.lower() for u in service_uuids or ()], named
+
+
+def pick_band(seen, known=None, only=False):
+    """Which of the devices in range to connect to. seen: {address: (rssi, named)}.
+    The known one when it is there; otherwise (unless only=True) the strongest named band, and only without
+    any named band the strongest nameless candidate. None when there is nothing to take."""
+    if known:
+        for a in seen:
+            if a.upper() == known.upper():
+                return a
+        if only:
+            return None
+    for want_named in (True, False):
+        pool = [a for a, (_, named) in seen.items() if named == want_named]
+        if pool:
+            return max(pool, key=lambda a: seen[a][0])
+    return None
 
 
 class Notch:
@@ -149,11 +207,11 @@ class ThinkGear:
 
 
 class XM20Stream:
-    def __init__(self, sim: bool = False, address: str = ADDRESS, sensitivity: float = 1.0):
+    def __init__(self, sim: bool = False, address: str | None = None, sensitivity: float = 1.0):
         self.sim = sim
         self.sim_state = "relax"    # simulation only: "relax" or "focus" changes the fake signal
         self.sim_clench_every = (10.0, 20.0)   # simulation only: seconds between fake clenches (Flappy wants more)
-        self.address = address
+        self.address = address      # None: the remembered band, else the nearest one. An address: that band only
         self.sensitivity = sensitivity
         self.raw = collections.deque(maxlen=FS * 60)       # hum filtered out
         self.raw_in = collections.deque(maxlen=FS * 60)    # as the band sent it
@@ -165,7 +223,7 @@ class XM20Stream:
         self.esense = collections.deque(maxlen=1800)
         self.latest: dict = {}
         self.events: "queue.Queue[tuple]" = queue.Queue()
-        self.status = "sim" if sim else "connecting"
+        self.status = "sim" if sim else "scanning"
         self.samples = 0
         self.clench_level = 0.0
         self.blink_level = 0.0
@@ -184,8 +242,15 @@ class XM20Stream:
         self._thread = None
         self.on_raw_cb = None       # optional extra callbacks
         self.on_esense_cb = None
-        self.device_info: dict = {}  # manufacturer / model / hardware / firmware once connected
+        self.device_info: dict = {}  # address / manufacturer / model / hardware / firmware once connected
         self.connected_at = None
+        # which band (see BAND_FILE): what the apps can show while the search runs and once it is connected
+        self.seeking = None         # the remembered address being looked for; None while any band will do
+        self.in_range: dict = {}    # bands heard in the current or last search: {address: (rssi, named)}
+        self.band = None            # address of the band being connected to, or connected
+        self.band_new = False       # this band was not the remembered one: it has just been saved in its place
+        self._switch = threading.Event()
+        self._exclude = set()       # after switch_band(): the band that was left, skipped in the next search
 
     # ------------------------------------------------------------ public
     def start(self):
@@ -198,6 +263,12 @@ class XM20Stream:
         self._stop.set()
         if self._thread and self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=4)
+
+    def switch_band(self):
+        """Forget the remembered band and connect to another band in range instead. With no other band in
+        range it comes back to this one. Nothing happens in simulation or when an address was given."""
+        if not self.sim and not self.address:
+            self._switch.set()
 
     def seconds_since_clench(self):
         return time.time() - self.last_clench
@@ -323,31 +394,85 @@ class XM20Stream:
         else:
             asyncio.run(self._run_ble())
 
+    async def _wait(self, event, seconds):
+        """Wait for the event, at most `seconds`, giving up within 0.25 s of stop() or switch_band().
+        True if it was set."""
+        end = time.monotonic() + seconds
+        while not (event.is_set() or self._stop.is_set() or self._switch.is_set()) and time.monotonic() < end:
+            await asyncio.sleep(0.25)
+        return event.is_set()
+
+    async def _find_band(self, known=None, only=False, exclude=(), scanner=None):
+        """Listen for bands in range and return the one to connect to (a bleak device), or None.
+        With a known address the search ends the moment that band shows; when it has not shown after
+        KNOWN_WAIT_S, another band in range is taken instead (never with only=True). Without one, the search
+        ends GATHER_S after the first band shows and takes the strongest, so the nearest of two wins.
+        Addresses in `exclude` are not heard at all. self.in_range follows the search as it runs."""
+        if scanner is None:
+            from bleak import BleakScanner as scanner
+        skip = {a.upper() for a in exclude}
+        seen = {}                                  # address -> (device, rssi, named)
+        first, hit = asyncio.Event(), asyncio.Event()
+        self.in_range = {}
+
+        def on_adv(dev, adv):
+            if dev.address.upper() in skip:
+                return
+            ok, named = looks_like_band(dev.name or adv.local_name, adv.service_uuids)
+            old = seen.get(dev.address)
+            if not ok and not old:
+                return
+            named = named or bool(old and old[2])              # the name comes in some packets only
+            seen[dev.address] = (dev, adv.rssi, named)
+            self.in_range = {**self.in_range, dev.address: (adv.rssi, named)}   # a new dict: other threads read it
+            first.set()
+            if known and dev.address.upper() == known.upper():
+                hit.set()
+
+        async with scanner(detection_callback=on_adv):
+            if known:
+                await self._wait(hit, KNOWN_WAIT_S)
+            elif await self._wait(first, SCAN_S):
+                await self._wait(asyncio.Event(), GATHER_S)
+        addr = pick_band({a: (rssi, named) for a, (_, rssi, named) in seen.items()}, known, only)
+        return seen[addr][0] if addr else None
+
+    def _clear_signal(self):
+        """Drop everything heard from the band that was left, so the next band starts from its own signal."""
+        for d in (self.raw, self.raw_in, self._hum, self._amp, self.esense, self.clip_times, self.blink_times,
+                  self.clench_times, self._hf_base, self._lf_base):
+            d.clear()
+        self._chunk = []
+        self._hum_sq = 0.0
+        self._notches = [Notch(f) for f in notch_frequencies()]
+        self.latest = {}
+
     async def _run_ble(self):
-        from bleak import BleakClient, BleakScanner
+        from bleak import BleakClient
         tg = ThinkGear(self._on_raw, self._on_esense)
-        addr = self.address
         while not self._stop.is_set():
             try:
+                if self._switch.is_set():                   # asked for another band while none was connected
+                    self._switch.clear()
+                    forget_band()
+                self.status = "scanning"
+                known = self.address or remembered_band()
+                self.seeking = known
+                dev = await self._find_band(known, only=bool(self.address), exclude=self._exclude)
+                if self._stop.is_set():
+                    break
+                if self._switch.is_set():
+                    continue
+                if dev is None:
+                    self.status = "no other band found" if self._exclude else "band not found, retrying"
+                    self._exclude = set()                   # so the band that was left is taken again
+                    await self._wait(asyncio.Event(), 3)
+                    continue
                 self.status = "connecting"
-                try:
-                    client = BleakClient(addr, timeout=15)
-                    await client.connect()
-                except Exception:
-                    self.status = "scanning"
-                    found = await BleakScanner.discover(timeout=8, return_adv=True)
-                    addr = None
-                    for a, (dev, adv) in found.items():
-                        if (dev.name or "").lower().startswith("xmind") or NUS_SERVICE in [u.lower() for u in adv.service_uuids]:
-                            addr = a
-                            break
-                    if not addr:
-                        addr = self.address
-                        self.status = "band not found, retrying"
-                        await asyncio.sleep(3)
-                        continue
-                    client = BleakClient(addr, timeout=15)
-                    await client.connect()
+                self.band, self.band_new = dev.address, False
+                client = BleakClient(dev, timeout=15)
+                await client.connect()
+                self.device_info = {"address": dev.address}
                 for uuid, label in (("2a29", "manufacturer"), ("2a24", "model"),
                                     ("2a27", "hardware"), ("2a26", "firmware")):
                     try:
@@ -359,21 +484,32 @@ class XM20Stream:
                 self.status = "streaming"
                 self.connected_at = time.time()
                 last = self.samples
-                while not self._stop.is_set() and client.is_connected:
+                while not (self._stop.is_set() or self._switch.is_set()) and client.is_connected:
                     for _ in range(8):                      # 2 s stall check, but react to stop() within 0.25 s
                         await asyncio.sleep(0.25)
-                        if self._stop.is_set():
+                        if self._stop.is_set() or self._switch.is_set():
                             break
-                    if self._stop.is_set():
+                    if self._stop.is_set() or self._switch.is_set():
                         break
                     if self.samples == last:
                         break               # stalled
                     last = self.samples
+                    self._exclude = set()
+                    if not self.address and (known or "").upper() != dev.address.upper():
+                        known = dev.address                 # remembered only once its samples really arrive
+                        remember_band(known)
+                        self.band_new = True
                 try:
                     await client.disconnect()
                 except Exception:
                     pass
-                self.status = "reconnecting"
+                if self._switch.is_set():                   # leave this band and look for another
+                    self._switch.clear()
+                    forget_band()
+                    self._exclude = {dev.address}
+                    self._clear_signal()
+                else:
+                    self.status = "reconnecting"
             except Exception as e:  # noqa: BLE001
                 self.status = f"error: {e}"
                 await asyncio.sleep(3)
@@ -381,7 +517,8 @@ class XM20Stream:
     def _run_sim(self):
         """Synthetic EEG with alpha/beta content, a blink every ~5.5 s, a clench every sim_clench_every s."""
         self.status = "sim"
-        self.device_info = {"manufacturer": "simulation", "model": "fake XMind20", "hardware": "-", "firmware": "-"}
+        self.device_info = {"manufacturer": "simulation", "model": "fake XMind20", "hardware": "-", "firmware": "-",
+                            "address": "-"}
         self.connected_at = time.time()
         t0 = time.time()
         n = 0

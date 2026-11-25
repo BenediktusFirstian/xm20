@@ -13,6 +13,13 @@ Two graphs and an info panel
   right   predicted state and why, signal quality, the main band ratios, the band's own attention and
           meditation scores, blinks, clenches, device
 
+Which band
+  The viewer is also where a band is connected and chosen; the other apps then use the same one. The band that
+  streamed last is saved (data/band.txt) and connects by itself when it is in range. With no saved band, or
+  when the saved one has not shown up after a few seconds, the nearest band in range connects and is saved in
+  its place. While it searches, the panel lists the saved band and the bands it hears. N switches to another
+  band in range at once (and saves that one); with no other band in range it comes back to the same one.
+
 No user or model. The predicted state comes from the raw EEG alone: contact and artifact checks,
 then ratios of theta, alpha and beta (4-25 Hz, blinks and clenches cut out) and the signal's roughness
 (muscle), compared with this session's own quiet seconds (so it needs a 30 s warm-up).
@@ -33,7 +40,7 @@ import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 from matplotlib.ticker import PercentFormatter
 
-from xm20.stream import XM20Stream, FS
+from xm20.stream import XM20Stream, FS, KNOWN_WAIT_S, remembered_band
 from xm20.features import BANDS, SLOW_S, slow_spectrum, clean_mask, muscle
 from xm20.paths import RAW_DIR
 
@@ -80,16 +87,18 @@ plt.rcParams.update({"font.size": 10, "axes.titlesize": 12, "axes.titleweight": 
 
 
 def connection_state(stream, sim):
-    """Return (label, colour, connected?) for the banner."""
+    """Return (label, colour, connected?) for the banner. The words before the two spaces are the short form."""
     if stream.status.startswith("error"):
         return f"BLUETOOTH ERROR  {stream.status[6:]}", RED, False
     if stream.status != "streaming" and not sim:
         st = stream.status
-        label = {"connecting": "NOT CONNECTED  connecting to the band...",
-                 "scanning": "NOT CONNECTED  searching for the band...",
+        label = {"connecting": f"CONNECTING  to the band {stream.band or ''}...",
+                 "scanning": (f"SEARCHING  for the saved band {stream.seeking}..." if stream.seeking
+                              else "SEARCHING  no saved band yet: looking for any XMind20..."),
                  "reconnecting": "CONNECTION LOST  reconnecting...",
-                 "band not found, retrying": "NOT CONNECTED  band not found. Is it on? Is the phone app closed?"}.get(st, st)
-        return label, GREY, False
+                 "no other band found": "NOT CONNECTED  no other band in range: going back to the last one...",
+                 "band not found, retrying": "NOT CONNECTED  no band found. Is it on? Is the phone app closed?"}.get(st, st)
+        return label, BLUE if st in ("connecting", "scanning") else GREY, False
     if stream.raw and time.time() - stream.raw[-1][0] > STALE_S:
         return "CONNECTION LOST  no data for a few seconds, reconnecting...", RED, False
     if not stream.raw:
@@ -100,6 +109,37 @@ def connection_state(stream, sim):
     if contact == "weak":
         return f"WEAK CONTACT  usable: mains hum ({hum:.0f}) is filtered out, the readings are noisier.", ORANGE, True
     return "CONNECTED  signal good", GREEN, True
+
+
+def band_search_lines(stream):
+    """The info panel while no band is connected: the saved band, the bands heard so far, and what happens next."""
+    saved = remembered_band()
+    lines = [f"Saved band   {saved or 'none yet'}", "", "Bands in range"]
+    heard = sorted(stream.in_range.items(), key=lambda kv: -kv[1][0])
+    for address, (rssi, named) in heard:
+        note = "saved" if saved and address.upper() == saved.upper() else "" if named else "no name"
+        lines.append(f"  {address}  {rssi:4d} dBm  {note}".rstrip())
+    if not heard:
+        lines.append("  none heard yet")
+    lines.append("")
+    if saved:
+        lines += ["The saved band connects by itself when",
+                  f"it is in range. After {KNOWN_WAIT_S:.0f} s without it the",
+                  "nearest band connects and is saved",
+                  "in its place.",
+                  "",
+                  "N = connect to another band now"]
+    else:
+        lines += ["The nearest band connects by itself",
+                  "and is saved for next time."]
+    lines += ["",
+              "Checklist",
+              "  1. Band switched on (light blinking)",
+              "  2. XNeuro app closed / disconnected",
+              "  3. No other XM20 program running",
+              "  4. Band within a few metres",
+              "  5. This computer's Bluetooth on"]
+    return lines
 
 
 # ---------------------------------------------------------------- signal maths
@@ -225,6 +265,18 @@ class Analyzer:
         if new == self.state:
             self.why = why
 
+    def restart(self):
+        """Another band is coming: learn this session's normal again. The time per state so far is kept."""
+        now = time.time()
+        self.state_time[self.state] += now - self.state_since
+        self.t0 = self.state_since = self.cand_since = now
+        self.hist.clear()
+        for d in self.base.values():
+            d.clear()
+        self.sm, self.cand = None, None
+        self.state, self.why = "warming up", ""
+        self.markers.clear()
+
     def close(self):
         self.state_time[self.state] += time.time() - self.state_since
 
@@ -310,6 +362,13 @@ def main():
                            "session. Try closing your eyes for 10 s: alpha rises.",
                 fontsize=8.5, color=GREY, transform=ax_txt.transAxes, ha="left", va="bottom")
 
+    def on_key(event):
+        if (event.key or "").lower() == "n" and not SIM:   # another band: forget the saved one, take the next nearest
+            stream.switch_band()
+            an.restart()
+
+    fig.canvas.mpl_connect("key_press_event", on_key)
+
     try:
         while plt.fignum_exists(fig.number) and (t_end is None or time.time() < t_end):
             label, colour, connected = connection_state(stream, SIM)
@@ -320,23 +379,11 @@ def main():
             if not m:
                 nodata.set_text("no data yet" if not stream.raw else "")
                 if not connected:
-                    lost = "LOST" in label
-                    state_txt.set_text("CONNECTION LOST" if lost else "NOT CONNECTED")
-                    state_txt.set_color(RED if lost else GREY)
-                    why_txt.set_text(stream.status)
-                    di = stream.device_info
-                    info_txt.set_text("\n".join([
-                        "Checklist:",
-                        "  1. Band switched on (light blinking)",
-                        "  2. XNeuro app closed / disconnected",
-                        "  3. No other XM20 program running",
-                        "  4. Band within a few metres",
-                        "",
-                        f"Last device: {di.get('manufacturer', '-')} {di.get('model', '')}",
-                        f"Samples so far: {stream.samples}",
-                        "",
-                        "Reconnects automatically.",
-                    ]))
+                    short = label.split("  ")[0]
+                    state_txt.set_text(short)
+                    state_txt.set_color(RED if "LOST" in short or "ERROR" in short else colour)
+                    why_txt.set_text(textwrap.fill(label.split("  ", 1)[-1], 48))
+                    info_txt.set_text("\n".join(band_search_lines(stream)))
                     l_raw.set_color("#b2bec3")
             else:
                 l_raw.set_color("#2d3436")
@@ -395,7 +442,12 @@ def main():
                     f"Device       {di.get('manufacturer', '?')} {di.get('model', '')}",
                     f"Firmware     {di.get('firmware', '?')}",
                     f"Logging      {'on: data/raw/' if LOG else 'off'}",
-                ]))
+                ] + ([] if SIM else [
+                    "",
+                    f"Band         {di.get('address', '?')}",
+                    "             " + ("new: saved for next time" if stream.band_new else "the saved band"),
+                    "N = switch to another band",
+                ])))
             fig.canvas.draw_idle()
             fig.canvas.flush_events()
             plt.pause(STEP_S)

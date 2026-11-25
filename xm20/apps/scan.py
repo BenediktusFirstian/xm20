@@ -2,8 +2,8 @@
 XM20 headband Bluetooth LE explorer.
 
 Usage:
-  python xm20.py scan              # scan 10 s, list nearby BLE devices
-  python xm20.py scan <ADDRESS>    # connect, dump services, listen to every
+  python tools.py scan              # scan 10 s, list nearby BLE devices
+  python tools.py scan <ADDRESS>    # connect, dump services, listen to every
                                    # notify characteristic for 30 s and log
                                    # raw bytes to xm20_log.txt
 
@@ -40,7 +40,7 @@ async def scan():
         print(f"{rssi:5d} dBm  {addr}  {name!r:32}  {uuids} {flag}")
     if not rows:
         print("No BLE devices seen. Is Bluetooth on and the headband powered?")
-    print("\nRe-run with the address to connect:  python xm20.py scan <ADDRESS>")
+    print("\nRe-run with the address to connect:  python tools.py scan <ADDRESS>")
 
 
 async def explore(address: str):

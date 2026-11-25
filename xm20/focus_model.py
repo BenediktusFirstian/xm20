@@ -10,10 +10,10 @@ Live use      : clf = FocusClassifier(user)
                 "unfocused" / "unknown"), clf.noisy (too few clean seconds to say anything)
                 clf.source: "model" (your usable model) > "user_model" (the shared one) > "attention" (the band's own)
 
-    python xm20.py train  [user]     # (re)train from all of the user's sessions, print report
-    python xm20.py train  [user] --only collect1     # ... from one kind of session (collect / collect1 / all)
-    python xm20.py report [user]     # print the saved model's report
-    python xm20.py models            # users with data and models
+    python tools.py train  [user]     # (re)train from all of the user's sessions, print report
+    python tools.py train  [user] --only collect1     # ... from one kind of session (collect / collect1 / all)
+    python tools.py report [user]     # print the saved model's report
+    python tools.py models            # users with data and models
 
 Design (reworked 2026-11-11, after documentation/reports/Forehead EEG focus literature.md)
   * 9 features a second (MODEL_FEATURES), all from 3-25 Hz except an explicit muscle term, because at the
@@ -761,7 +761,7 @@ def format_report(meta):
     ]
     if meta.get("only"):
         lines.append(f"           only {meta['only']} sessions are used; {meta.get('sessions_left_out', 0)} other session(s) "
-                     f"left out  (python xm20.py train {meta['user']} --only all  uses every session again)")
+                     f"left out  (python tools.py train {meta['user']} --only all  uses every session again)")
     st = meta.get("steady")
     if st:
         lines.append(f"           of these, collect1: {st['sessions']} session(s), {st['runs']} runs, {st['n_steady']} steady "
@@ -881,7 +881,7 @@ def user_summary(name):
     if own_meta:
         lines.append((f"focus model: {own_meta['cv_accuracy'] * 100:.0f}% accurate, {own_meta['n_sessions']} session(s)", True))
     elif meta and not is_current(meta):
-        lines.append(("focus model: from an older version, run  xm20.py train  to rebuild it", False))
+        lines.append(("focus model: from an older version, run  tools.py train  to rebuild it", False))
     elif meta:
         lines.append((f"focus model: too weak to use yet ({meta['cv_accuracy'] * 100:.0f}%), collect again", False))
     elif n_sess:
@@ -904,7 +904,7 @@ class FocusClassifier:
         self.source, own_meta, _ = pick_source(self.user)
         own = load_meta(self.user) if not is_shared(self.user) else None
         if own and not is_current(own):
-            self.reason = "your focus model is from an older version (run xm20.py train to rebuild it)"
+            self.reason = "your focus model is from an older version (run tools.py train to rebuild it)"
         elif own and not own_meta:
             self.reason = (f"your focus model is too weak ({(own.get('cv_accuracy') or 0)*100:.0f}% vs attention "
                            f"{(own.get('attention_only_accuracy') or 0)*100:.0f}%)")
@@ -1048,7 +1048,7 @@ def cli(argv=None):
             print("no users yet: run xm20.py collect")
     elif cmd == "train":
         if not user:
-            sys.exit("no current user: pass a name, e.g.  python xm20.py train alice")
+            sys.exit("no current user: pass a name, e.g.  python tools.py train alice")
         try:
             print(format_report(train(user, only=only)))
         except ValueError as e:                      # nothing to train on, or a wrong --only

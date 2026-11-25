@@ -7,10 +7,10 @@ For every session of the user, in turn as the calibration session:
   short : train on its first N blocks only (default 4 = 2 focus + 2 relax = 2 minutes)
   whole : train on that whole session
 and score each on every OTHER session. Beside that, the report's own number for each test session:
-  full  : trained on all the other sessions (leave-one-session-out, what `xm20.py train` reports)
+  full  : trained on all the other sessions (leave-one-session-out, what `tools.py train` reports)
 
 Two ways to re-centre the test session (see focus_model, session re-centring):
-  offline : z-scored against the whole test session's mean and sd, as `xm20.py train` scores it
+  offline : z-scored against the whole test session's mean and sd, as `tools.py train` scores it
   live    : replayed second by second through SessionCentring, starting from the calibration data's mean and
             sd, as the focus app would run it. This is the honest "out of the gate" number: the app does not
             know the session's mean in advance.

@@ -24,6 +24,8 @@ Everything below was found by connecting to the band from a laptop. None of it i
 - `6e400002-...` RX, write: host to band. Not needed; the band streams as soon as anything subscribes.
 - No pairing, no bonding, no encryption, no start command. One BLE connection at a time; while connected the band stops advertising.
 - Device Information service (`180a`) exposes the four strings above.
+- Every band has its own address, so the toolkit holds none: it finds a band by the name `XMind20` and remembers
+  the last one that streamed in `data/band.txt`.
 
 ## Data format
 

@@ -19,9 +19,9 @@ Live use      : clf = FocusClassifier(user)
                 clf.p (0..1 smoothed), clf.score (0..100), clf.state ("focused"/"unfocused"/"unknown")
                 clf.source: "svm" (usable model) > "baseline" (the user's eyes-open profile) > "attention"
 
-    python xm20.py train  [user]     # (re)train from all of the user's sessions, print report
-    python xm20.py report [user]     # print the saved model's report
-    python xm20.py models              # users with data and models
+    python tools.py train  [user]     # (re)train from all of the user's sessions, print report
+    python tools.py report [user]     # print the saved model's report
+    python tools.py models              # users with data and models
 
 Design
   * one feature row per second from a 2 s window; extract_row() is the ONLY feature code,
@@ -661,7 +661,7 @@ def cli(argv=None):
             print("no users yet: run xm20.py baseline, then xm20.py collect")
     elif cmd == "train":
         if not user:
-            sys.exit("no current user: pass a name, e.g.  python xm20.py train alice")
+            sys.exit("no current user: pass a name, e.g.  python tools.py train alice")
         print(format_report(train(user)))
     else:
         meta = load_meta(user) if user else None
@@ -670,4 +670,4 @@ def cli(argv=None):
 
 if __name__ == "__main__":
     # was: cli(). Disabled so this read-only copy can never overwrite models/<user>_focus.* with an SVM.
-    print("xm20/svm.py is a read-only copy of the old SVM focus model. Use: python xm20.py train")
+    print("xm20/svm.py is a read-only copy of the old SVM focus model. Use: python tools.py train")

@@ -24,10 +24,15 @@ writes every command. To get an `xm20` command that works from any folder, insta
 pip install -e .
 ```
 
-After that `xm20 focus` is the same as `python xm20.py focus`.
+After that `xm20 focus` is the same as `python xm20.py focus`, and `xm20-tools train` the same as
+`python tools.py train`.
 
-On Windows, Smart App Control blocks the unsigned Bluetooth library that `bleak` needs. If `python xm20.py scan`
-fails with "Application Control policy has blocked this file", Smart App Control has to be off.
+There are two command lines. `xm20.py` holds the apps, which open a window: the viewer, the two ways to collect,
+focus, drone, adapt, flappy and breathe. `tools.py` holds the terminal tools: train, report, models, relabel and
+scan.
+
+On Windows, Smart App Control blocks the unsigned Bluetooth library that `bleak` needs. If the viewer shows
+"Application Control policy has blocked this file", Smart App Control has to be off.
 
 ## Quick start, in this order
 
@@ -35,16 +40,31 @@ Switch the band on, put it on bare forehead skin, and close the XNeuro phone app
 connection at a time). Then, from the repository root:
 
 ```bash
-python xm20.py scan              # optional: confirms the band is visible as XMind20
+python xm20.py viewer            # 1. connects the band and shows its signal; close it when the signal is good
 ```
 
 ```bash
-python xm20.py collect           # 1. ~5 min: your name, focus / relax blocks, then your focus model is trained
+python xm20.py collect           # 2. ~5 min: your name, focus / relax blocks, then your focus model is trained
 ```
 
 ```bash
-python xm20.py focus             # 2. live level: DEEP FOCUS / FOCUSED / DISTRACTED / MUCH DISTRACTED
+python xm20.py focus             # 3. live level: DEEP FOCUS / FOCUSED / DISTRACTED / MUCH DISTRACTED
 ```
+
+### Connecting a band
+
+No address has to be set, and there is nothing to pair. Run the viewer:
+
+- **A band that was used before** is saved in `data/band.txt` and connects by itself whenever it is in range,
+  even with a second band switched on beside it.
+- **A new band** connects by itself when there is no saved band, or when the saved one has not shown up after
+  6 seconds: the nearest band named `XMind20` is taken, and saved in place of the old one once its signal arrives.
+- **To switch at once**, press `N` in the viewer: it forgets the saved band and connects to another one in
+  range. With no other band in range it comes back to the same one.
+
+While it searches, the viewer's panel lists the saved band and every band it hears, with its signal strength.
+Once connected, the panel shows the band's address and whether it is the saved one or a new one. Every other
+app connects the same way and to the same saved band; only the viewer has the `N` key.
 
 Close each window before starting the next app. The `launchers/` folder has double-click `.bat` files for the
 same commands, numbered in this order.
@@ -64,29 +84,36 @@ from one letter task and labels each second by how the task was going: steady, o
 |---|---|
 | `python xm20.py collect` | The calibration: your name (it becomes the current user), then alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. The session's raw EEG is saved next to its rows, so the features can be recomputed when they change. The start screen picks 2 to 8 blocks (default 8, about 5 min) and shows what that name already has; every session adds to the same person's earlier ones and the model retrains on all of them (before / after accuracy shown). A first session needs 4+ blocks to train. FOCUS blocks take turns between letter counting and a typing test (accuracy, net speed and pauses; seconds spent in a pause are left out of training). Options: `--blocks 6` (pre-select, total), `--block-s 45`, `--task letters` / `typing` / `subtract` (one focus task only). |
 | `python xm20.py collect1` | Another way to collect, training the same model on all of a person's sessions of both kinds. One letter a second fades into the next at the dot: press SPACE for every letter except X, hold back on X. 3 runs of 6 minutes (the start screen picks 1 to 3), with a break between runs and a first-time practice. About once a minute a question asks where your attention was just before (one number key). Nothing is scored on screen during a run. At the end each second is labelled steady or unsteady from the key presses, the labels are checked, and the model is retrained. Besides the rows and the raw EEG it saves `<session>.task.json`: every letter, key press and answer. Options: `--runs 2`, `--run-s 360`, `--probe-s 60` (average time between questions), `--practice`. |
-| `python xm20.py relabel [user]` | Works out the steady / unsteady labels of every collect1 session again, from the letters, key presses and answers saved in its `.task.json`, with the rules as they are now in `xm20/steady.py`. Nothing has to be recorded again when a rule changes. It prints each session's label counts before and after and its label checks; retrain afterwards. |
+| `python xm20.py viewer` | Two live graphs, the raw EEG and the frequency bands (delta to gamma, share of the signal over the last minute; delta is labelled "eyes" and gamma "muscle", because at the forehead that is mostly what they are), plus an info panel with a **predicted state** worked out from the raw EEG alone, and the reason for it. The state uses theta, alpha and beta only, with blinks cut out, and the signal's roughness for "tense". It is also where a band is connected and chosen (see "Connecting a band"; `N` switches to another band). No user, profile or model, and nothing saved unless `--log` (raw CSV appends to `data/raw/`). `--seconds N` auto-stops. |
 | `python xm20.py breathe` | A paced breathing break, no band needed: a dot grows for 4 s (in) and shrinks for 6 s (out), six breaths a minute, for 4 minutes. One key press before and after rates how calm you feel; each break adds a line to `data/breathe_log.csv`. Options: `--minutes 3` (1 to 10), `--rate 5.5` (4.5 to 7 breaths a minute). It is the one kind of "frequency matching" that held up in `documentation/reports/Entrainment and vehicle sleep.md`, for calm, not for focus. |
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). A second estimate, "no calibration" (`xm20/rawfocus.py`: a fixed formula on the live features, read against this session's own running average, no model), runs beside it as a blue line for comparison, with how often the two agree; `N` hides it. Logs both to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
-| `python xm20.py viewer` | Two live graphs, the raw EEG and the frequency bands (delta to gamma, share of the signal over the last minute; delta is labelled "eyes" and gamma "muscle", because at the forehead that is mostly what they are), plus an info panel with a **predicted state** worked out from the raw EEG alone, and the reason for it. The state uses theta, alpha and beta only, with blinks cut out, and the signal's roughness for "tense". No user, profile or model, and nothing saved unless `--log` (raw CSV appends to `data/raw/`). `--seconds N` auto-stops. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
 | `python xm20.py drone` | Focus Drone, a viewer: the drone flies on by itself and its height follows your live focus, with the last minute drawn as a trail behind it. `U` change person, `K` keyboard demo, `P` pause. |
 | `python xm20.py adapt` | Adaptive focus environment: reacts only to sustained focus changes (60 s smoothing, hysteresis, 3 min dwell, 10 min cooldown, max 3 changes/hour). On sustained low focus the **screen warms** from 6500 K to 4500 K over 90 s (Windows gamma ramp, never below 3400 K) and the **sound** crossfades over 20 s from brown noise at 0.20 to pink noise at 0.25 (or a WAV in `sounds/`); recovery undoes both. Only the app's own volume, capped at 0.5. A small window shows the state with **Pause** (hold the room as it is) and **Quit**. Screen colours and sound are restored on Quit, Ctrl+C, closing the console, or a crash; after a hard kill the next start, or `--reset-screen`, restores them. Warns if Night Light or f.lux is on. Logged to `data/adapt.db`. `--user NAME`, `--sim`, `--seconds N`, `--no-sound`, `--no-screen`, `--no-window`, `--dry-run` (touch nothing), `--demo [FADE_S]` shows both environments in about 35 s, `--simulate-score [scenario]` runs scripted scenarios instantly. Tests: `python -m unittest discover tests`. |
-| `python xm20.py scan [ADDRESS]` | BLE scan, or dump a device's services and 30 s of raw bytes. |
-| `python xm20.py train [user]` | Retrain the focus model from saved sessions. |
-| `python xm20.py report [user]` | Print the saved model's report. |
-| `python xm20.py models` | List users with data and models. |
 
-Every app accepts `--sim` for synthetic data without the band, and `--user NAME` where it makes sense.
+Every app that uses the band accepts `--sim` for synthetic data without it, and `--user NAME` where it makes sense.
+
+The tools print to the terminal and open no window:
+
+| Tool | What it does |
+|---|---|
+| `python tools.py train [user]` | Retrain the focus model from saved sessions. |
+| `python tools.py report [user]` | Print the saved model's report. |
+| `python tools.py models` | List users with data and models. |
+| `python tools.py relabel [user]` | Works out the steady / unsteady labels of every collect1 session again, from the letters, key presses and answers saved in its `.task.json`, with the rules as they are now in `xm20/steady.py`. Nothing has to be recorded again when a rule changes. It prints each session's label counts before and after and its label checks; retrain afterwards. |
+| `python tools.py scan [ADDRESS]` | BLE scan, or dump a device's services and 30 s of raw bytes. |
 
 ## How the pieces fit
 
 ```
-xm20.py                 entry point (python xm20.py <command>), a thin wrapper around xm20/cli.py
-pyproject.toml          project metadata and the `xm20` command for `pip install -e .`
+xm20.py                 the apps (python xm20.py <command>), a thin wrapper around xm20/cli.py
+tools.py                the terminal tools (python tools.py <command>), the same wrapper
+pyproject.toml          project metadata and the `xm20` and `xm20-tools` commands for `pip install -e .`
 requirements.txt        the dependencies (pyproject.toml reads them from here)
 xm20/
-  cli.py                the command line: which command starts which app
-  stream.py             Bluetooth connection in a background thread, auto-reconnect, ThinkGear parser,
+  cli.py                both command lines: which command starts which app or tool
+  stream.py             Bluetooth connection in a background thread (finds the band by name, remembers the
+                        last one), auto-reconnect, ThinkGear parser,
                         clench / blink detection with adaptive thresholds, simulation mode
   features.py           signal maths: spectra, 1/f fit, periodic band power, Hjorth, muscle
   steady.py             collect1's logic: letter sequence, which press belongs to which letter, the steadiness
@@ -183,7 +210,7 @@ classes. A model that fails to beat that bar, or scores under 60%, is saved but 
 and say so.
 Each session's raw EEG is kept (`<session>.raw.npz`). When the features change, `train` replays it through the
 same code the live apps use and rebuilds the rows, so nothing has to be collected again. A model trained on
-older features is ignored until `python xm20.py train` rebuilds it.
+older features is ignored until `python tools.py train` rebuilds it.
 
 ### collect1: steady against unsteady, inside one task
 
@@ -231,7 +258,7 @@ the honest answer to "can the signal tell steady from unsteady"; **clock**, what
 predicts (near 50% means the labels do not just follow the clock); and **probes**, how often the model said
 focused in the seconds before each kind of answer. One collect1 session needs 2 runs or more to be tested.
 
-By default a person's model is trained on their sessions of both kinds. `python xm20.py train <name> --only
+By default a person's model is trained on their sessions of both kinds. `python tools.py train <name> --only
 collect1` (or `--only collect`) trains it on one kind alone, and the choice stays with the model: the retraining
 at the end of every later session keeps to it, and the report says which sessions were left out.
 `--only all` goes back to every session.
@@ -250,7 +277,7 @@ listed) that shows what exists for that name, then use the best source available
 2. **Shared 'user' model**, when the person has no usable model of their own (see below).
 3. **Band attention score**, when there is neither.
 
-`python xm20.py models` lists every known user, what data they have and which source the apps will use.
+`python tools.py models` lists every known user, what data they have and which source the apps will use.
 
 ### No name: the shared "user"
 
@@ -258,7 +285,7 @@ listed) that shows what exists for that name, then use the best source available
 apps use it; a new name without data of its own falls back to it too.
 
 - **Shared model** (`models/user_focus.*`): every person's `collect` sessions pooled into one model, rebuilt after
-  every `collect` (or `python xm20.py train user`). It is validated **leave-one-person-out**: each person is held
+  every `collect` (or `python tools.py train user`). It is validated **leave-one-person-out**: each person is held
   out in turn and scored by a model trained on everyone else, because the question is how it does on someone it has
   never seen. It is used only with 2+ people and when it beats the band's attention score.
 - With no data from anyone, `user` is the band's own attention score, which is NeuroSky's algorithm tuned on
@@ -329,6 +356,8 @@ also runs without the band with `--sim`, which is the quickest way to see a chan
 ## Troubleshooting
 
 - **Not connected**: band off, XNeuro still connected on the phone, or another XM20 app still open.
+- **Bluetooth error**: the computer's Bluetooth is switched off. Switch it on; the apps retry by themselves.
+- **The wrong band connects**: the saved band is in range. Open the viewer and press `N` to switch to the other one.
 - **Off skin**: slide the band below the hairline, press for a few seconds, a damp forehead helps.
 - **Weak contact**: the apps keep working (the mains hum is filtered out), but the focus reading is noisier.
   A better contact is still worth having: the lower the hum number in the status line, the better.

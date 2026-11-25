@@ -19,6 +19,7 @@ dynamic = ["version", "dependencies"]       # the version is xm20.__version__, t
 
 [project.scripts]
 xm20 = "xm20.cli:main"
+xm20-tools = "xm20.cli:tools"
 
 # Install it editable (`pip install -e .`): the toolkit keeps data/ and models/ next to the code (xm20/paths.py),
 # so a copy inside site-packages would write its recordings there.
