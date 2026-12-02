@@ -17,6 +17,12 @@ The apps (xm20.py). Three ways to run them, all the same:
   python xm20.py adapt                adapt screen warmth and sound to sustained focus changes
   python xm20.py flappy               clench-controlled Flappy Bird
   python xm20.py breathe              a paced breathing break: six breaths a minute for a few minutes, no band needed
+  python xm20.py nap                  nap recorder: saves the raw EEG, marks when you fell asleep by key presses,
+                                      and shows the recorded signal afterwards
+  python xm20.py nap --live           ... with the signal and the ezscore-f sleep scorer's reading shown live
+  python xm20.py nap --show           look at the saved naps without recording (no band needed)
+  python xm20.py nap_viewer           just the live view: the signal and the ezscore-f sleep scorer's reading,
+                                      with no ticks and no alarm; nothing is saved
   python xm20.py --version            print the toolkit's version
 
 Every app that uses the band accepts --sim (fake data, no band needed). Only one app can hold the band at a time.
@@ -31,6 +37,9 @@ The tools (tools.py, or `xm20-tools` after `pip install -e .`):
   python tools.py models              list users, their focus model, and which source the apps use
   python tools.py relabel [user]      work out the collect1 labels again from the saved key presses
   python tools.py scan [ADDRESS]      Bluetooth LE scan, or dump one device's services and raw bytes
+  python tools.py napscore [user]     a side test: score the newest nap with the ezscore-f sleep scorer and print
+                                      its stages beside the key presses
+  python tools.py ezscore-setup       build the separate Python 3.11 environment ezscore-f needs, once
 """
 import importlib
 import sys
@@ -48,6 +57,8 @@ APPS = {
     "adapt": ("xm20.apps.adapt", "main", None),
     "flappy": ("xm20.apps.flappy", "main", None),
     "breathe": ("xm20.apps.breathe", "main", None),
+    "nap": ("xm20.apps.nap", "main", None),
+    "nap_viewer": ("xm20.apps.nap_viewer", "main", None),
 }
 TOOLS = {
     "train": ("xm20.focus_model", "cli", ["train"]),
@@ -55,6 +66,8 @@ TOOLS = {
     "models": ("xm20.focus_model", "cli", ["list"]),
     "relabel": ("xm20.steady", "cli", []),
     "scan": ("xm20.apps.scan", "main", None),
+    "napscore": ("xm20.sleepscore", "cli", ["score"]),
+    "ezscore-setup": ("xm20.sleepscore", "cli", ["setup"]),
 }
 SCRIPT = {id(APPS): "xm20.py", id(TOOLS): "tools.py"}
 

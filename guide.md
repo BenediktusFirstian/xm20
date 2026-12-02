@@ -70,6 +70,8 @@ The other apps connect to the same saved band.
 | `adapt` | Warms the screen and changes the sound when focus stays low | yes |
 | `flappy` | Flappy Bird, played by clenching your jaw | yes |
 | `breathe` | A 4-minute paced breathing break | no |
+| `nap_viewer` | Just the live view: the signal as it comes in and the ezscore-f sleep scorer's reading. No ticks, no alarm, nothing saved | yes |
+| `nap` | Nap recorder: records a nap with a quiet tick every 20 to 30 s that you answer with a key, wakes you, then shows the recorded signal. `V` before the nap shows the signal and the ezscore-f sleep scorer's reading live instead of a black screen | yes (`nap --show` opens saved naps without it) |
 
 ### The tools: `python tools.py <command>`
 
@@ -82,6 +84,8 @@ These print to the terminal and need no band, except `scan`.
 | `models` | Lists users and their models |
 | `relabel` | Works out the `collect1` labels again after a rule change |
 | `scan` | Lists every Bluetooth device in range, for troubleshooting |
+| `napscore` | A side test: scores a saved nap with the ezscore-f sleep scorer and prints its stages beside your key presses |
+| `ezscore-setup` | Builds the separate Python 3.11 environment ezscore-f needs, once (about 2 GB) |
 
 Try it without the band:
 
@@ -106,6 +110,9 @@ xm20/                the code
   focus_model.py     the focus model: training, testing, live levels
   rawfocus.py        a focus estimate that needs no calibration
   steady.py          the labelling rules for collect1
+  nap.py             the nap recorder's rules: which key press answers which tick, when the answers stopped
+  sleepscore.py      runs the ezscore-f sleep scorer on a nap and compares it with the key presses
+  ezscore_runner.py  the part of that which runs inside ezscore-f's own Python 3.11
   profile.py         user names and the current user
   screen.py          screen warmth, for adapt
   soundscape.py      sound, for adapt
@@ -113,7 +120,7 @@ xm20/                the code
   paths.py           where data/ and models/ live
   svm.py             an old copy of the first model, kept for reading only
   apps/              one file per command: focus_collect.py, focus_collect1.py, focus.py,
-                     viewer.py, drone.py, flappy.py, adapt.py, breathe.py, scan.py
+                     viewer.py, drone.py, flappy.py, adapt.py, breathe.py, nap.py, nap_viewer.py, scan.py
 
 launchers/           double-click .bat files for Windows
 tests/               automatic checks of the code
@@ -132,6 +139,7 @@ models/              your trained focus models (made when you run the apps)
 |---|---|
 | Calibration sessions, with their raw EEG | `data/focus/<your name>/` |
 | Live focus logs | `data/focus_log/<your name>/` |
+| Recorded naps: raw EEG, ticks and key presses | `data/nap/<your name>/` |
 | Your trained model | `models/<your name>_focus.joblib` |
 
 ## Check that the code works

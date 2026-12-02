@@ -28,8 +28,8 @@ After that `xm20 focus` is the same as `python xm20.py focus`, and `xm20-tools t
 `python tools.py train`.
 
 There are two command lines. `xm20.py` holds the apps, which open a window: the viewer, the two ways to collect,
-focus, drone, adapt, flappy and breathe. `tools.py` holds the terminal tools: train, report, models, relabel and
-scan.
+focus, drone, adapt, flappy, breathe, nap and nap_viewer. `tools.py` holds the terminal tools: train, report, models, relabel,
+scan, napscore and ezscore-setup.
 
 On Windows, Smart App Control blocks the unsigned Bluetooth library that `bleak` needs. If the viewer shows
 "Application Control policy has blocked this file", Smart App Control has to be off.
@@ -86,6 +86,8 @@ from one letter task and labels each second by how the task was going: steady, o
 | `python xm20.py collect1` | Another way to collect, training the same model on all of a person's sessions of both kinds. One letter a second fades into the next at the dot: press SPACE for every letter except X, hold back on X. 3 runs of 6 minutes (the start screen picks 1 to 3), with a break between runs and a first-time practice. About once a minute a question asks where your attention was just before (one number key). Nothing is scored on screen during a run. At the end each second is labelled steady or unsteady from the key presses, the labels are checked, and the model is retrained. Besides the rows and the raw EEG it saves `<session>.task.json`: every letter, key press and answer. Options: `--runs 2`, `--run-s 360`, `--probe-s 60` (average time between questions), `--practice`. |
 | `python xm20.py viewer` | Two live graphs, the raw EEG and the frequency bands (delta to gamma, share of the signal over the last minute; delta is labelled "eyes" and gamma "muscle", because at the forehead that is mostly what they are), plus an info panel with a **predicted state** worked out from the raw EEG alone, and the reason for it. The state uses theta, alpha and beta only, with blinks cut out, and the signal's roughness for "tense". It is also where a band is connected and chosen (see "Connecting a band"; `N` switches to another band). No user, profile or model, and nothing saved unless `--log` (raw CSV appends to `data/raw/`). `--seconds N` auto-stops. |
 | `python xm20.py breathe` | A paced breathing break, no band needed: a dot grows for 4 s (in) and shrinks for 6 s (out), six breaths a minute, for 4 minutes. One key press before and after rates how calm you feel; each break adds a line to `data/breathe_log.csv`. Options: `--minutes 3` (1 to 10), `--rate 5.5` (4.5 to 7 breaths a minute). It is the one kind of "frequency matching" that held up in `documentation/reports/Entrainment and vehicle sleep.md`, for calm, not for focus. |
+| `python xm20.py nap` | The nap recorder. It saves the raw EEG of a nap, plays a quiet tick every 20 to 30 s that you answer with any key or a click, and wakes you with a plain alarm (25 min after the start; `Left` / `Right` change it). When you fall asleep you stop answering, so the key presses mark the sleep onset without any EEG. Before the nap `T` plays the tick and `Up` / `Down` set its volume. The screen is black during the nap and `Esc` ends it early. Afterwards the viewer shows the recording: the whole nap as a picture of its frequencies, one dot per tick (filled when you answered), and 30 seconds of the signal itself, moved by clicking the picture or with `Left` / `Right`. `python xm20.py nap --show` opens the saved naps without recording (no band needed); `Up` / `Down` go through them. `V` on the start screen (or `--live`) shows the signal and the ezscore-f sleep scorer's reading live during the nap instead of the black screen. Saved to `data/nap/<name>/`. Options: `--minutes 40` (0 = no alarm), `--user NAME`, `--live`, `--session NAME` (with `--show`), `--window`. See "Nap recorder" below. |
+| `python xm20.py nap_viewer` | Just the live view of the nap recorder, with nothing around it: the band's signal as it comes in (its frequencies so far and the newest 30 seconds of the signal itself) and, above it, what the ezscore-f sleep scorer says about the last 30 seconds, asked again every 10 seconds. No ticks, no alarm, no start screen, and nothing is saved. The newest 50 minutes are kept on screen. The scorer takes about a minute to load and its reading is unchecked on this band; without it the signal is shown alone. `Esc` closes. See "Nap recorder" below. |
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). A second estimate, "no calibration" (`xm20/rawfocus.py`: a fixed formula on the live features, read against this session's own running average, no model), runs beside it as a blue line for comparison, with how often the two agree; `N` hides it. Logs both to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
 | `python xm20.py drone` | Focus Drone, a viewer: the drone flies on by itself and its height follows your live focus, with the last minute drawn as a trail behind it. `U` change person, `K` keyboard demo, `P` pause. |
@@ -102,6 +104,8 @@ The tools print to the terminal and open no window:
 | `python tools.py models` | List users with data and models. |
 | `python tools.py relabel [user]` | Works out the steady / unsteady labels of every collect1 session again, from the letters, key presses and answers saved in its `.task.json`, with the rules as they are now in `xm20/steady.py`. Nothing has to be recorded again when a rule changes. It prints each session's label counts before and after and its label checks; retrain afterwards. |
 | `python tools.py scan [ADDRESS]` | BLE scan, or dump a device's services and 30 s of raw bytes. |
+| `python tools.py napscore [user]` | Scores that person's newest nap with ezscore-f and prints its stages beside the key presses. `--session NAME` picks another nap, `--list` shows every saved nap, `--keys` prints the key-press result only, `--model ez6rt` uses the scorer's live model. |
+| `python tools.py ezscore-setup` | Builds what ezscore-f needs, once: Python 3.11, TensorFlow 2.15 and a copy of ezscore's repository with its models, in `%LOCALAPPDATA%\xm20\ezscore` (about 2 GB, outside this folder). Then scores ezscore's demo night as a self-test. `--check` only reports. |
 
 ## How the pieces fit
 
@@ -116,6 +120,10 @@ xm20/
                         last one), auto-reconnect, ThinkGear parser,
                         clench / blink detection with adaptive thresholds, simulation mode
   features.py           signal maths: spectra, 1/f fit, periodic band power, Hjorth, muscle
+  nap.py                the nap recorder's logic: which press answers which tick, the sleep onset by the key
+                        presses, the awake / asleep label of each half-minute, the samples on an even time grid
+  sleepscore.py         the ezscore-f side test: its environment, scoring a nap, the comparison with the key presses
+  ezscore_runner.py     the one file that runs inside ezscore-f's own Python 3.11, not the toolkit's
   steady.py             collect1's logic: letter sequence, which press belongs to which letter, the steadiness
                         trace, the steady / unsteady label of each second and the checks on those labels
   profile.py            the name rule and the "current user" pointer
@@ -127,14 +135,15 @@ xm20/
   soundscape.py         adapt's sound: seamless looping noise / WAV, equal-power crossfades, own volume only
   screen.py             adapt's screen warmth: gamma ramp per display, gradual fades, backup and guaranteed reset
   paths.py              where data/ and models/ live
-  apps/                 focus_collect, focus_collect1, breathe, focus, viewer, flappy, drone, adapt, scan
+  apps/                 focus_collect, focus_collect1, breathe, nap, nap_viewer, focus, viewer, flappy, drone, adapt,
+                        scan
 tests/                  unit tests, no band needed (python -m unittest discover tests)
 experiments/            one-off studies behind the numbers in documentation/ (public data, short calibration)
 launchers/              double-click .bat files (Windows)
 sounds/                 optional WAVs for adapt (e.g. rain.wav; set it as the low_focus sound in adapt's CONFIG)
 documentation/          everything that is not code: three summaries (basics, ML in EEG, usage cases), the full
                         research reports and their notes, and DEVICE.md (the band's identity, UUIDs, packet format)
-data/                   generated, git-ignored: focus sessions with their raw EEG, logs, raw captures
+data/                   generated, git-ignored: focus sessions with their raw EEG, naps, logs, raw captures
 models/                 generated, git-ignored: trained focus models
 ```
 
@@ -325,6 +334,100 @@ name"). The drone flies on by itself; concentrating raises it and relaxing lower
 - `U` changes person, `P` pauses, `K` switches to keyboard control with the arrow keys for demos without the band.
   With `--sim`, hold Space to make the simulated brain focus.
 
+## Nap recorder
+
+`python xm20.py nap` (or `launchers/Nap.bat`) records a nap and then shows its signal. The recording is the second of three planned stages, taken from
+`documentation/reports/Entrainment and vehicle sleep.md` (items 3 and 6): a plain nap timer, a recorder, and
+only then waking timed by sleep, as an experiment against the plain timer. The recorder's alarm is that plain
+timer. Nothing here detects sleep or times the alarm by it.
+
+**The label.** A quiet tick plays every 20 to 30 s, never at a fixed pace, and you press any key or click when
+you hear it. A sleeping person stops answering. From the saved times (`xm20/nap.py`):
+
+| | Rule |
+|---|---|
+| answered | a press within 10 s of a tick; each press answers the newest tick, once |
+| sleep onset | the first tick of the first 3 missed in a row, about a minute without an answer |
+| each half-minute | awake when every tick in it was answered, asleep when none was, mixed otherwise |
+
+Only the times are saved, so a rule can change without recording again. Two limits: people keep answering
+through part of the lightest sleep (N1) and stop for good around N2, so this onset is later than the first
+drowsiness; and a missed tick can be a tick that was too quiet, which is why the volume is set by ear first
+(clear to hear, easy to sleep through) and kept for next time.
+
+**Practical.** The tick goes to the computer's default sound device, which is the band when it is connected
+as a Bluetooth headset. The window goes full screen and black, the computer is kept awake, and the recording is
+rewritten every minute, so a crash loses a minute at most. Closing the laptop lid still puts it to sleep.
+A nap is `data/nap/<name>/<date_time>.raw.npz` (the raw EEG, in a collect session's layout) and
+`<date_time>.nap.json` (every tick and key press, the contact every 10 s, the settings).
+
+**The viewer** opens when the nap ends, and for any saved nap with `python xm20.py nap --show`. It shows the
+recording and nothing worked out from it:
+
+| | What it shows |
+|---|---|
+| top | the whole nap as a picture of its frequencies: time runs left to right, 0 to 30 Hz bottom to top, and a brighter spot means more of that frequency then. A grey band is a stretch where the band sent nothing |
+| middle | one dot per tick, filled when you answered it and a ring when you did not, with a line where the answers stopped and one where the alarm began. Under it, for a nap recorded with the live view, a strip of what ezscore-f said as it ran: one colour for awake, one for REM, one for the other sleep stages, grey for artifact |
+| bottom | 30 seconds of the signal itself, with drift below 0.5 Hz and everything above 40 Hz (mains hum among it) taken out, at the place marked on the top picture. The ticks and key presses in those 30 seconds are marked. The height scale is the same all through the nap |
+
+Click the top picture, or press `Left` / `Right`, to move the 30 seconds; it starts where the answers stopped.
+`Up` / `Down` go through the saved naps, and the mouse over the top picture reads out the time and frequency
+under it, with what ezscore-f said then if it was running.
+
+**The live view.** Press `V` on the start screen (or start with `--live`) and the nap is recorded with the same
+graphs on screen instead of a black one, drawn as the signal comes in: the frequency picture growing to the
+right, the ticks, and the newest 30 seconds of signal. Above them is what the ezscore-f sleep scorer (next
+section) says about the last 30 seconds: awake, N1, N2, N3, REM or artifact, how sure it is, and the chance it
+gives each. It is asked again every 10 seconds, and each answer colours a strip under the ticks, which is saved
+with the nap and shown in the viewer afterwards. The choice of `V` is kept for next time.
+
+The scorer takes about a minute to load after `V` is pressed (the top line says when it is ready), and its
+first reading comes 30 seconds into the nap. Without ezscore-f installed the live view shows the signal alone.
+Three things to keep in mind. The reading is unchecked on this band, like everything from this scorer. A live
+reading knows only the past: on ezscore's demo night it gave the same stage as the reading made afterwards on
+the whole night in 79% of half-minutes, and the same awake-or-asleep call in 92%. And a lit screen is not a good
+thing to nap in front of, so the live view is for watching, or for someone else to watch; the black screen
+stays the default.
+
+`python xm20.py nap_viewer` (or `launchers/Nap Viewer.bat`) is that live view alone: it opens straight onto the
+graphs and the scorer's reading, with no ticks, no alarm and nothing saved.
+
+### ezscore-f, a side test
+
+[ezscore-f](https://github.com/coonwg1/ezscore) (Coon et al. 2025, MIT licence) is a ready-made sleep scorer
+for forehead EEG: wake, N1, N2, N3, REM or artifact for every 30 s. It needs Python 3.9 to 3.11 with TensorFlow
+2.15, so it cannot run in the toolkit's own Python. `python tools.py ezscore-setup` builds it a separate
+environment once; after that `python tools.py napscore` scores a saved nap in the terminal (the result is saved
+beside the nap as `<date_time>.ez6.json`), and the nap app's live view shows its reading while a nap runs.
+
+It is a test, not a feature, for three reasons:
+
+- It was trained on the ZMax band's two forehead channels. The XM20 has one, so the scorer gets that channel and
+  a copy of it 2 s later as the second. The left-right difference that carries the sideways eye movements of REM
+  sleep is gone either way.
+- The XM20 seems to pass little below 3 Hz, where the slow waves of deep sleep are. That was seen in awake
+  recordings and has not been measured on a sleeping one.
+- Only the key presses know whether you slept. So the report prints the scorer's stages above the key presses,
+  half-minute by half-minute, counts how often the two agree on awake or asleep, and gives the share that calling
+  every half-minute by the commoner label would have reached. A score that does not beat that share shows nothing.
+
+`ezscore-setup` ends with a self-test on ezscore's own demo night (one person, ZMax band, 802 half-minutes): the
+toolkit's runner must give exactly the stages ezscore's own code gives, and it prints how much of the two-channel
+result survives with one channel. Measured on 2026-12-02:
+
+| Given to the scorer | Same stage | Wake it still finds |
+|---|---|---|
+| one channel and its copy 2 s later (what the toolkit does) | 82 to 84% | 75 to 90% |
+| the same channel twice | 45% | 5% |
+| channel and copy, after a gentle cut below 3 Hz | 64% | 65% |
+| channel and copy, after a steep cut below 3 Hz | 49% | none: nearly everything becomes N2 |
+
+So how the single channel is handed over matters a great deal, and the delay was chosen on that one night. The
+last two rows are the open question for this band: if it cuts low frequencies steeply, the scorer will show
+sleep where you were awake, and the key presses printed under its stages will say so. ezscore's own scoring function fails
+on recordings under 50 minutes, so the runner has its own prediction loop; the preprocessing is ezscore's,
+unchanged.
+
 ## Development
 
 ```bash
@@ -333,7 +436,8 @@ python -m unittest discover tests
 ```
 
 The tests need no band and take about a minute. They cover the signal maths, the focus model
-and its validation, collect's and collect1's labelling, and adapt's state machine, screen and sound. Every app
+and its validation, collect's and collect1's labelling, the nap recorder's rules, and adapt's state machine, screen
+and sound. Every app
 also runs without the band with `--sim`, which is the quickest way to see a change working.
 
 - The version is `__version__` in `xm20/__init__.py`; `xm20 --version` prints it.

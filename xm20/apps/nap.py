@@ -1,0 +1,793 @@
+"""
+xm20.py nap - the nap recorder: saves the raw EEG of a nap, marks when you fell asleep by key presses, and
+shows the recorded signal afterwards.
+
+  python xm20.py nap                       # record a nap; alarm 25 minutes after you start
+  python xm20.py nap --minutes 40          # 5 to 120; 0 = no alarm, Esc ends it (3 hours at most)
+  python xm20.py nap --user ben            # whose nap (default: the current user)
+  python xm20.py nap --live                # during the nap, show the signal and ezscore-f's reading as they come in
+  python xm20.py nap --show                # no recording: look at the saved naps (the band is not needed)
+  python xm20.py nap --show --session 20261202_140000
+  python xm20.py nap --window              # stay in a window instead of going full screen
+  python xm20.py nap --sim --auto --minutes 0.5 --tick 2 3      # headless test
+
+Recording. Lie down with a hand on a key or the mouse. A quiet tick plays every 20 to 30 s (never at a fixed
+pace, so it cannot be anticipated) and you press any key, or click, each time you hear it. Nothing happens when
+you miss one. A sleeping person stops answering, so the last answers mark the sleep onset without any EEG: the
+label the raw recording, and any sleep scorer run on it, can be checked against. The alarm is a plain timer; it
+is not timed by sleep.
+
+Before the nap: T plays the tick, Up / Down set its volume (kept for next time), Left / Right the alarm.
+Set the tick so that you hear it clearly but would sleep through it. During the nap the screen is black, the
+computer is kept awake, and Esc ends the nap early. The alarm starts soft and grows; any key stops it.
+
+The viewer, after the nap and with --show. It shows the recording:
+  top     the whole nap as a picture of its frequencies: time runs left to right, 0 to 30 Hz bottom to top,
+          and a brighter spot means more of that frequency then
+  rows    one dot per tick, filled when you answered it, with a line where the answers stopped; and, when the
+          nap was recorded with the live view, a strip of what ezscore-f said as it ran
+  bottom  30 seconds of the signal itself, with drift and mains hum taken out, at the place marked on the top
+          picture. Click the top picture, or press Left / Right, to move it; the ticks and key presses in
+          those 30 seconds are marked.
+Up / Down go through the saved naps.
+
+The live view, during the nap. V on the start screen (or --live) swaps the black screen for the same graphs,
+drawn as the signal comes in: the frequency picture growing to the right, the ticks, the newest 30 seconds of
+signal, and above them what the ezscore-f sleep scorer says about the last 30 seconds (awake, N1, N2, N3, REM
+or artifact, with how sure it is), read again every 10 seconds. The choice is kept for next time. It needs
+ezscore-f (python tools.py ezscore-setup), which takes about a minute to load after V is pressed; without it
+the live view shows the signal alone. The readings are that scorer's guess from this band's one channel and
+are unchecked on this band (xm20/sleepscore.py says why); they are saved with the nap. A lit screen is not a
+good thing to nap in front of: the live view is for watching, or for someone else to watch.
+
+Saved to data/nap/<user>/: <date_time>.raw.npz (raw EEG, as collect saves it) and <date_time>.nap.json (every
+tick, every key press, the contact every 10 s), rewritten every minute during the nap, so a crash loses little. The json also holds the live ezscore-f
+readings, when there were any.
+"""
+import array
+import os
+import random
+import sys
+import threading
+import time
+import tkinter as tk
+from datetime import datetime
+
+import numpy as np
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.figure import Figure
+from matplotlib.patches import Patch
+
+from xm20 import nap, sleepscore
+from xm20.profile import current_user, slug
+from xm20.stream import FS, XM20Stream
+from xm20.ui import BG, FG, DIM, PANEL, GREEN, GREY, FONT, beep, connection_status
+
+
+def arg(flag, default, cast=float, n=1):
+    if flag in sys.argv and len(sys.argv) > sys.argv.index(flag) + n:
+        try:
+            vals = [cast(v) for v in sys.argv[sys.argv.index(flag) + 1: sys.argv.index(flag) + 1 + n]]
+            return vals[0] if n == 1 else tuple(vals)
+        except ValueError:
+            return default
+    return default
+
+
+SIM = "--sim" in sys.argv
+AUTO = "--auto" in sys.argv
+SHOW = "--show" in sys.argv
+LIVE = "--live" in sys.argv
+WINDOW = "--window" in sys.argv or AUTO
+USER = arg("--user", None, str)
+SESSION = arg("--session", None, str)
+MIN_MINUTES, MAX_MINUTES, MAX_HOURS = 5, 120, 3
+
+
+def clamp_minutes(m):
+    """0 means no alarm; anything else is held between MIN_MINUTES and MAX_MINUTES (a test may go shorter)."""
+    return 0 if m <= 0 else m if AUTO else min(MAX_MINUTES, max(MIN_MINUTES, m))
+
+
+MINUTES = clamp_minutes(arg("--minutes", nap.DEFAULT_MINUTES))
+TICK_GAP = arg("--tick", nap.TICK_GAP_S, float, n=2)      # for tests; real naps keep 20 to 30 s
+RAW_LEAD_S = 30            # raw EEG kept from this long before the nap starts
+SAVE_EVERY_S = 60
+CONTACT_EVERY_S = 10
+PRESS_GAP_S = 0.3          # a held key repeats: presses closer together than this are one press
+ALARM_EVERY_S, ALARM_START, ALARM_GROW = 2.5, 0.08, 1.3
+SR = 44100
+NIGHT_BG, NIGHT_FG = "#000000", "#2b2b2b"    # during the nap: a black screen with text just visible
+
+VIEW_S = 30.0              # the viewer's lower graph shows this much signal
+SIGNAL_C = "#3987e5"
+# strength in the frequency picture: one colour, from the background up to nearly white
+STRENGTH = LinearSegmentedColormap.from_list("strength", [BG, "#1f4f8f", SIGNAL_C, "#dbe9ff"])
+STRENGTH.set_bad(PANEL)    # where the band sent nothing
+# the live view
+LIVE_DRAW_S = 2.0          # the graphs are redrawn this often
+LIVE_SCORE_S = 10.0        # ezscore-f is asked for a reading this often
+LIVE_MIN_WIDTH_S = 300.0   # the time axis starts 5 minutes wide and grows from there
+LIVE_STALE_S = 45.0        # a reading older than this is no longer shown as "now"
+# ezscore-f's stages: colour only groups them (awake, REM, the other sleep stages), three colours that stay apart
+# for colour-blind readers on this background; the reading in words says which stage it is
+AWAKE_C, REM_C, SLEEP_C = "#c98500", "#d55181", "#3987e5"
+EZ_COLOUR = {5: AWAKE_C, 4: REM_C, 1: SLEEP_C, 2: SLEEP_C, 3: SLEEP_C, 6: GREY}
+EZ_LEGEND = [(AWAKE_C, "awake"), (REM_C, "REM"), (SLEEP_C, "sleep (N1, N2, N3)"), (GREY, "artifact")]
+EZ_NAME = {5: "awake", 1: "N1, the lightest sleep", 2: "N2, light sleep", 3: "N3, deep sleep", 4: "REM",
+           6: "artifact (it cannot tell)"}
+EZ_ORDER = [(5, "awake"), (1, "N1"), (2, "N2"), (3, "N3"), (4, "REM"), (6, "artifact")]      # for the line of chances
+
+
+# ------------------------------------------------------------------------------------------------ sound
+def tick_wave(sr=SR):
+    """The tick: a 1 kHz click that dies away in a few hundredths of a second. Mono, peak about 1."""
+    t = np.arange(int(0.09 * sr)) / sr
+    return (np.sin(2 * np.pi * 1000 * t) * np.minimum(t / 0.002, 1) * np.exp(-t / 0.015)).astype(np.float32)
+
+
+def alarm_wave(sr=SR):
+    """The alarm: two soft rising notes."""
+    t = np.arange(int(0.35 * sr)) / sr
+    env = np.minimum(t / 0.02, 1) * np.minimum((t[-1] - t) / 0.05, 1)
+    return np.concatenate([np.sin(2 * np.pi * f * t) * env for f in (660, 880)]).astype(np.float32)
+
+
+class Sound:
+    """The default output device, held open for the whole nap so a Bluetooth speaker does not doze off and
+    swallow a tick. Without a sound device it falls back to the system beep, which cannot be made quiet."""
+
+    def __init__(self):
+        self.lock, self.playing, self.stream, self.error = threading.Lock(), [], None, None
+        self.tick_buf, self.alarm_buf = tick_wave(), alarm_wave()
+        # far too quiet to hear; it keeps speakers that switch off on pure silence awake
+        self.floor = (np.random.default_rng(0).standard_normal(SR) * 1e-4).astype(np.float32)
+        self.floor_pos = 0
+        try:
+            import sounddevice as sd
+            self.stream = sd.OutputStream(samplerate=SR, channels=2, dtype="float32", callback=self._callback)
+            self.stream.start()
+            self.device = sd.query_devices(kind="output")["name"]
+        except Exception as e:  # noqa: BLE001 - no PortAudio, no device, device busy
+            self.stream, self.error, self.device = None, str(e), "system beep"
+
+    def _callback(self, out, frames, _time, _status):
+        mix = self.floor[(self.floor_pos + np.arange(frames)) % SR].copy()
+        self.floor_pos = (self.floor_pos + frames) % SR
+        with self.lock:
+            for item in self.playing:
+                buf, pos = item
+                part = buf[pos:pos + frames]
+                mix[:len(part)] += part
+                item[1] = pos + frames
+            self.playing = [p for p in self.playing if p[1] < len(p[0])]
+        np.clip(mix, -1, 1, out=mix)
+        out[:] = mix[:, None]
+
+    def play(self, buf, volume, fallback_hz):
+        if self.stream is None:
+            beep(fallback_hz, 120)
+            return
+        with self.lock:
+            self.playing.append([buf * np.float32(min(1.0, volume)), 0])
+
+    def tick(self, volume):
+        self.play(self.tick_buf, volume, 1000)
+
+    def alarm(self, volume):
+        self.play(self.alarm_buf, volume, 760)
+
+    def close(self):
+        stream, self.stream = self.stream, None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def keep_awake(on):
+    """Windows: stop the computer and its screen from going to sleep while a nap is recorded."""
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | (0x00000001 | 0x00000002 if on else 0))
+    except (AttributeError, OSError):
+        pass                    # not Windows: nothing to do
+
+
+# ------------------------------------------------------------------------------------------------ the viewer
+class SignalView(tk.Frame):
+    """One nap, finished or still being recorded: its frequencies over the whole nap, a dot per tick, the
+    ezscore-f readings made while it ran, and VIEW_S seconds of the signal itself. For a finished nap those
+    seconds are at the place picked on the top picture; for a running one they are the newest."""
+    HELP = "Top: brighter = more of that frequency at that time.      Dots: filled = tick answered, ring = tick missed."
+
+    def __init__(self, master):
+        super().__init__(master, bg=BG)
+        self.reading = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 15, "bold"))     # live only: see set_live()
+        self.chances = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 10))
+        self.fig = Figure(figsize=(8.7, 4.9), dpi=100, facecolor=BG)
+        self.ax_spec = self.fig.add_axes([0.09, 0.585, 0.89, 0.39])
+        self.ax_ticks = self.fig.add_axes([0.09, 0.51, 0.89, 0.06])
+        self.ax_ez = self.fig.add_axes([0.09, 0.45, 0.89, 0.045])
+        self.ax_trace = self.fig.add_axes([0.09, 0.07, 0.89, 0.2])
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self)
+        self.canvas.get_tk_widget().config(bg=BG, highlightthickness=0)
+        self.canvas.get_tk_widget().pack()
+        self.readout = tk.Label(self, text=self.HELP, bg=BG, fg=DIM, font=(FONT, 10))
+        self.readout.pack(pady=(2, 0))
+        self.canvas.mpl_connect("button_press_event", self.on_click)
+        self.canvas.mpl_connect("motion_notify_event", self.on_move)
+        self.canvas.mpl_connect("figure_leave_event", lambda e: self.readout.config(text=self.HELP))
+        self.info = self.keys = self.span = None
+        self.live = False
+        self.ticks_row, self.since = True, "into the nap"      # nap_viewer has no ticks and no nap: it changes these
+        self.samples = (np.zeros(0), np.zeros(0, bool))       # the nap's samples as recorded, and where there are any
+        self.x, self.dur, self.width_s, self.at, self.amp = np.zeros(0), 1.0, 1.0, 0.0, 1.0
+
+    @staticmethod
+    def style(ax):
+        ax.set_facecolor(BG)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            ax.spines[side].set_color(GREY)
+        ax.tick_params(colors=DIM, labelsize=8, length=3)
+
+    def set_live(self, on):
+        """Live: the two lines of the ezscore-f reading sit above the graphs, and the height scale starts anew."""
+        self.live = on
+        self.reading.pack_forget()
+        self.chances.pack_forget()
+        if on:
+            self.amp = 1.0
+            self.reading.pack(before=self.canvas.get_tk_widget())
+            self.chances.pack(before=self.canvas.get_tk_widget(), pady=(0, 4))
+
+    def set_reading(self, text, detail=""):
+        self.reading.config(text=text)
+        self.chances.config(text=detail)
+
+    # ------------------------------------------------------------ one nap
+    def show(self, info, raw_t, raw_v):
+        self.info, self.keys = info, nap.analyse(info)
+        x, have = self.samples = nap.nap_samples(info, raw_t, raw_v)
+        self.dur = max(len(x) / FS, 1.0)
+        if self.live:                                          # only the newest part is drawn: clean just that
+            first = max(0, len(x) - int((VIEW_S + 30) * FS))
+            self.x = np.full(len(x), np.nan)
+            self.x[first:] = np.where(have[first:], nap.clean_signal(x[first:]), np.nan)
+            self.width_s = max(self.dur, LIVE_MIN_WIDTH_S)
+            self.at = self.dur
+        else:
+            self.x = np.where(have, nap.clean_signal(x), np.nan)
+            self.width_s = self.dur
+            onset = self.keys["onset_s"]
+            self.at = min(max(onset if onset is not None else self.dur / 2, VIEW_S / 2), max(VIEW_S / 2, self.dur - VIEW_S / 2))
+        seen = np.abs(self.x[np.isfinite(self.x)])
+        amp = max(float(np.percentile(seen, 99.5)) * 1.1, 1.0) if seen.size else 1.0
+        self.amp = max(self.amp, amp) if self.live else amp    # one height scale for the whole nap
+        self.draw_nap(*nap.spectrogram(x, have))
+        self.draw_signal()
+
+    def draw_nap(self, t, f, db):
+        """The upper graphs: the frequency picture of the whole nap, the row of ticks and the row of ezscore-f
+        readings, all against minutes into the nap."""
+        spec, row, ez, a = self.ax_spec, self.ax_ticks, self.ax_ez, self.keys
+        minutes = self.width_s / 60
+        spec.clear()
+        self.style(spec)
+        if db.size and np.isfinite(db).any():
+            low, high = np.nanpercentile(db, [5, 99])
+            spec.imshow(np.ma.masked_invalid(db), origin="lower", aspect="auto", cmap=STRENGTH, vmin=low, vmax=high,
+                        extent=[(t[0] - 1) / 60, (t[-1] + 1) / 60, f[0], f[-1]], interpolation="nearest")
+        spec.set_xlim(0, minutes)
+        spec.set_ylim(0, 30)
+        spec.set_yticks([0, 10, 20, 30])
+        spec.set_ylabel("Hz", color=DIM, fontsize=9, rotation=0, labelpad=8, va="center", ha="right")
+        spec.tick_params(labelbottom=False)
+
+        row.clear()
+        self.style(row)
+        row.spines["left"].set_visible(False)
+        gap_px = 800 * (self.dur / self.width_s) / max(len(a["ticks"]), 1)      # room per tick: smaller dots when crowded
+        size = min(24.0, max(3.0, (0.55 * gap_px) ** 2))
+        at = np.array(a["ticks"], float) - a["start"]
+        yes = np.array([rt is not None for rt in a["rts"]], bool)
+        row.scatter(at[yes] / 60, np.zeros(int(yes.sum())), s=size, color=GREEN, linewidths=0)
+        row.scatter(at[~yes] / 60, np.zeros(int((~yes).sum())), s=size, facecolors="none", edgecolors=DIM, linewidths=1)
+        row.set_xlim(0, minutes)
+        row.set_ylim(-1, 1)
+        row.set_yticks([])
+        row.set_ylabel("ticks", color=DIM, fontsize=9, rotation=0, labelpad=8, va="center", ha="right")
+        row.tick_params(labelbottom=False)
+        row.set_visible(self.ticks_row)
+
+        ez.clear()
+        self.style(ez)
+        ez.spines["left"].set_visible(False)
+        bars, before = {}, None
+        for when, stage, *_ in self.info.get("live") or []:    # each reading colours the time since the one before
+            s1 = when - a["start"]
+            s0 = max(s1 - nap.EPOCH_S, before if before is not None else s1 - nap.EPOCH_S)
+            bars.setdefault(EZ_COLOUR.get(stage, GREY), []).append((s0 / 60, (s1 - s0) / 60))
+            before = s1
+        for colour, spans in bars.items():
+            ez.broken_barh(spans, (-1, 2), facecolors=colour, linewidth=0)
+        if bars:
+            ez.legend(handles=[Patch(color=c, label=text) for c, text in EZ_LEGEND], loc="upper right", ncol=4, frameon=False,
+                      bbox_to_anchor=(1.0, -1.25), fontsize=8, labelcolor=DIM, handlelength=1, columnspacing=1.4,
+                      borderaxespad=0)
+        else:
+            ez.text(minutes / 2, 0, "no live ezscore-f reading" + (" yet" if self.live else " in this nap"), color=DIM,
+                    fontsize=8, ha="center", va="center")
+        ez.set_xlim(0, minutes)
+        ez.set_ylim(-1, 1)
+        ez.set_yticks([])
+        ez.set_ylabel("ezscore-f", color=DIM, fontsize=9, rotation=0, labelpad=8, va="center", ha="right")
+        ez.set_xlabel(f"minutes {self.since}", color=DIM, fontsize=9, labelpad=2, loc="left")
+
+        alarm = self.info["alarm_t"] - self.info["t_start"] if self.info.get("alarm_t") else None
+        for s, text in ((a["onset_s"], "answers stopped"), (alarm, "alarm")):
+            if s is not None:
+                for ax in (spec, row, ez):
+                    ax.axvline(s / 60, color=FG, linewidth=0.8, alpha=0.75)
+                left = s / 60 > minutes * 0.8
+                spec.text(s / 60, 29, f"{text} " if left else f" {text}", color=FG, fontsize=8, va="top",
+                          ha="right" if left else "left")
+        self.span = None
+
+    def draw_signal(self):
+        """The lower graph: VIEW_S seconds of the signal around self.at, and the mark on the top picture."""
+        ax, a = self.ax_trace, self.keys
+        start = min(max(self.at - VIEW_S / 2, 0.0), max(0.0, self.dur - VIEW_S))
+        end = start + VIEW_S
+        seg = self.x[int(start * FS):int(end * FS)]
+        ax.clear()
+        self.style(ax)
+        ax.plot(start + np.arange(len(seg)) / FS, seg, color=SIGNAL_C, linewidth=0.8)
+        ax.set_xlim(start, end)
+        ax.set_ylim(-self.amp, self.amp)
+        ax.set_yticks([])
+        ax.spines["left"].set_visible(False)
+        marks = np.arange(np.ceil(start / 5) * 5, end + 0.01, 5)
+        ax.set_xticks(marks)
+        ax.set_xticklabels([nap.clock(m) for m in marks])
+        what = "The last 30 seconds of the signal" if self.live else f"The signal from {nap.clock(start)} to {nap.clock(end)}"
+        ax.set_title(what + " (drift and mains hum taken out; the same height scale throughout)", loc="left",
+                     color=DIM, fontsize=9, pad=6)
+        for t, rt in zip(a["ticks"], a["rts"]):
+            if start <= t - a["start"] <= end:
+                ax.axvline(t - a["start"], color=GREY, linewidth=1)
+                ax.text(t - a["start"], self.amp * 0.95, " tick" + ("" if rt is not None or self.live else ", not answered"),
+                        color=DIM, fontsize=8, va="top")
+        presses = [p - a["start"] for p in self.info.get("presses", []) if start <= p - a["start"] <= end]
+        ax.plot(presses, [-self.amp * 0.86] * len(presses), linestyle="none", marker="^", markersize=6, color=FG)
+        for p in presses:
+            ax.text(p, -self.amp * 0.86, "  key", color=DIM, fontsize=8, va="center")
+        if self.span is not None:
+            self.span.remove()
+        self.span = self.ax_spec.axvspan(start / 60, end / 60, facecolor=FG, edgecolor=FG, alpha=0.22, linewidth=0.8)
+        self.canvas.draw_idle()
+
+    # ------------------------------------------------------------ moving about
+    def move(self, seconds):
+        if self.info is not None and not self.live:
+            self.at = min(max(self.at + seconds, VIEW_S / 2), max(VIEW_S / 2, self.dur - VIEW_S / 2))
+            self.draw_signal()
+
+    def on_click(self, e):
+        if self.info is not None and e.inaxes in (self.ax_spec, self.ax_ticks, self.ax_ez) and e.xdata is not None:
+            self.at = e.xdata * 60
+            self.move(0)
+
+    def on_move(self, e):
+        """Read out the moment under the mouse."""
+        if self.info is None or e.inaxes not in (self.ax_spec, self.ax_ticks, self.ax_ez) or e.xdata is None:
+            self.readout.config(text=self.HELP)
+            return
+        s, a = e.xdata * 60, self.keys
+        text = f"{nap.clock(s)} {self.since}"
+        if e.inaxes is self.ax_spec and e.ydata is not None:
+            text += f"     {e.ydata:.0f} Hz"
+        if a["ticks"]:
+            i = min(range(len(a["ticks"])), key=lambda k: abs(a["ticks"][k] - a["start"] - s))
+            if abs(a["ticks"][i] - a["start"] - s) <= 15:
+                text += "     nearest tick: " + ("answered" if a["rts"][i] is not None else "not answered")
+        rows = self.info.get("live") or []
+        if rows:
+            j = min(range(len(rows)), key=lambda k: abs(rows[k][0] - a["start"] - s))
+            if abs(rows[j][0] - a["start"] - s) <= 20:
+                text += f"     ezscore-f said: {EZ_NAME.get(rows[j][1], '?')}"
+        self.readout.config(text=text + ("" if self.live else "     click to see the signal here"))
+
+
+def reading_text(scorer, readings, now, started):
+    """The two lines above the live graphs: what ezscore-f says now, and the chance it gives each stage.
+    scorer: a sleepscore.LiveScorer or None; readings: [time, stage, six chances] so far; started: when the
+    recording began."""
+    if scorer is None or scorer.state == "failed":
+        return "ezscore-f: " + (scorer.error if scorer else "not started"), "the signal is shown without it"
+    if scorer.state == "loading":
+        return "ezscore-f is loading: about a minute", ""
+    if now - started < nap.EPOCH_S:
+        return "ezscore-f: waiting for the first 30 seconds", ""
+    if not readings:
+        return "ezscore-f: waiting for its first reading", ""
+    if now - readings[-1][0] > LIVE_STALE_S:
+        return "ezscore-f: no reading (too little signal from the band)", ""
+    _, stage, *chances = readings[-1]
+    return (f"ezscore-f now: {EZ_NAME.get(stage, '?')}  ({chances[stage - 1] * 100:.0f}% sure)",
+            "   ".join(f"{name} {chances[k - 1] * 100:.0f}%" for k, name in EZ_ORDER) + "      unchecked on this band")
+
+
+# ------------------------------------------------------------------------------------------------ the app
+class NapApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("XM20 nap recorder" + (" (simulation)" if SIM else ""))
+        self.geometry("900x740")
+        self.configure(bg=BG)
+        self.user = slug(USER or current_user() or "")
+        self.minutes = MINUTES
+        self.volume = nap.load_volume()
+        self.rng = random.Random()
+        self.rec = False                          # True while samples are being kept
+        self.raw_t, self.raw_v, self.es = array.array("d"), array.array("h"), []
+        self.ticks, self.presses, self.contact = [], [], []
+        self.alarm_t = self.wake_t = self.t_end = self.ended_by = None
+        self.name = self.path = self.info = None
+        self.next_tick = self.next_save = self.next_contact = self.next_alarm = 0.0
+        self.alarm_volume = ALARM_START
+        self.saving, self.save_n = threading.Lock(), 0
+        self.naps, self.nap_i = [], 0             # the viewer: this user's saved naps and the one shown
+        self.live_view = LIVE or bool(nap.load_settings().get("live_view"))     # during the nap: graphs, not a black screen
+        self.scorer = None                        # ezscore-f, loaded beside the app while the live view is on
+        self.live = []                            # its readings in this nap: [time, stage, six chances]
+        self.next_draw = self.next_score = 0.0
+        self.auto_due = []                        # --auto: when the fake sleeper presses
+
+        self.sound = None if SHOW else Sound()
+        self.stream = None
+        if not SHOW:
+            self.stream = XM20Stream(sim=SIM)
+            self.stream.on_raw_cb = self.on_raw
+            self.stream.on_esense_cb = self.on_esense
+            self.stream.start()
+
+        self.status = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 11))
+        self.status.pack(pady=(14, 0))
+        self.head = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 26, "bold"))
+        self.head.pack(pady=(26, 8))
+        self.body = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 13), justify="center", wraplength=780)
+        self.body.pack()
+        self.keys = tk.Label(self, text="", bg=BG, fg=DIM, font=("Consolas", 12), justify="left")
+        self.keys.pack(pady=(22, 0))
+        self.view = SignalView(self)
+        self.foot = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 11))
+        self.foot.pack(side="bottom", pady=(0, 12))
+
+        self.bind("<Key>", self.on_key)
+        self.bind("<Button>", self.on_click)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        if not AUTO:
+            self.after(100, self.focus_force)     # started from a console, the keys would otherwise stay there
+        self.phase, self.phase_t0 = "setup", time.time()
+        if SHOW:
+            self.show_viewer()
+        else:
+            self.show_setup()
+            if self.live_view:
+                self.start_scorer()
+        self.loop()
+
+    # ------------------------------------------------------------ recording (runs on the Bluetooth thread)
+    def on_raw(self, t, v):
+        if self.rec:
+            self.raw_t.append(t)
+            self.raw_v.append(max(-32768, min(32767, v)))
+
+    def on_esense(self, t, _es):
+        if self.rec:
+            la = self.stream.latest
+            self.es.append((t, la.get("poorSignal", 200), la.get("attention", 0), la.get("meditation", 0)))
+
+    # ------------------------------------------------------------ screens
+    def colours(self, bg, fg):
+        self.configure(bg=bg)
+        for w in (self.status, self.head, self.body, self.keys, self.foot):
+            w.config(bg=bg, fg=fg)
+
+    def show_setup(self):
+        alarm = f"{self.minutes:g} min after you start" if self.minutes else "off: Esc ends the nap"
+        self.head.config(text="Nap recorder")
+        self.body.config(text="Lie down with a hand on a key or the mouse.\n"
+                              f"A quiet tick plays every {TICK_GAP[0]:g} to {TICK_GAP[1]:g} seconds. "
+                              "Press any key, or click, each time you hear it.\n"
+                              "When you fall asleep you stop answering, and that moment is what this records.")
+        self.keys.config(text=f"T             play the tick\n"
+                              f"Up / Down     tick volume: {self.volume * 100:.0f}%   (clear to hear, easy to sleep through)\n"
+                              f"Left / Right  alarm: {alarm}\n"
+                              f"V             during the nap: {'live view of the signal and ezscore-f' if self.live_view else 'black screen'}\n"
+                              f"Space         start the nap\n"
+                              f"Esc           quit; during the nap: end it early")
+        who = f"recording as {self.user}" + ("" if USER or current_user() else "  (no user yet: --user NAME)")
+        sound = self.sound.device if not self.sound.error else f"no sound device, using the system beep ({self.sound.error})"
+        self.foot.config(text=f"{who}      sound: {sound}")
+
+    def start_scorer(self):
+        if self.scorer is None:
+            self.scorer = sleepscore.LiveScorer()
+
+    def reading_text(self, now):
+        return reading_text(self.scorer, self.live, now, self.t_start)
+
+    def draw_live(self, now):
+        """Redraw the live graphs from what has been recorded so far, and ask ezscore-f again when it is time."""
+        info, raw_t, raw_v, _ = self.snapshot()
+        self.view.show(info, raw_t, raw_v)
+        if self.scorer is not None and now >= self.next_score and self.phase == "nap":
+            if self.scorer.submit(*self.view.samples, now):
+                self.next_score = now + LIVE_SCORE_S
+
+    def start_nap(self):
+        now = time.time()
+        self.name = datetime.now().strftime("%Y%m%d_%H%M%S")
+        lead = [s for s in list(self.stream.raw_in) if s[0] >= now - RAW_LEAD_S]      # unfiltered, as on_raw gets them
+        self.raw_t = array.array("d", [t for t, _ in lead])
+        self.raw_v = array.array("h", [max(-32768, min(32767, v)) for _, v in lead])
+        self.es, self.rec = [], True
+        self.t_start = now
+        self.phase, self.phase_t0 = "nap", now
+        self.next_tick = now + self.rng.uniform(*TICK_GAP)
+        self.next_save, self.next_contact = now + SAVE_EVERY_S, now
+        self.live, self.next_draw, self.next_score = [], now, now + nap.EPOCH_S
+        nap.save_settings(tick_volume=round(self.volume, 4), live_view=self.live_view)
+        keep_awake(True)
+        self.head.config(text="")
+        self.body.config(text="press any key at each tick")
+        self.keys.config(text="")
+        self.foot.config(text="Esc ends the nap")
+        if self.live_view:                        # the graphs, in the window as it is
+            self.head.config(font=(FONT, 18, "bold"))
+            self.head.pack_configure(pady=(4, 2))
+            self.body.config(font=(FONT, 11), fg=DIM)
+            self.keys.pack_forget()
+            self.view.set_live(True)
+            self.view.pack(pady=(4, 0))
+            return
+        if not WINDOW:
+            self.attributes("-fullscreen", True)
+        self.config(cursor="none")
+        self.colours(NIGHT_BG, NIGHT_FG)
+
+    def start_alarm(self, now):
+        self.alarm_t, self.next_alarm, self.alarm_volume = now, now, ALARM_START
+        self.phase, self.phase_t0 = "alarm", now
+        self.colours(BG, FG)
+        self.head.config(text="Time to wake up")
+        self.body.config(text="press any key")
+        self.foot.config(text="")
+
+    def end_nap(self, why):
+        """Stop recording, save, and open the viewer on this nap."""
+        now = time.time()
+        self.rec = False
+        self.t_end, self.ended_by = now, why
+        if why == "alarm":
+            self.wake_t = now
+        keep_awake(False)
+        self.attributes("-fullscreen", False)
+        self.config(cursor="")
+        self.colours(BG, FG)
+        if self.scorer is not None:               # take what it still has, then let go of it
+            self.live += [[round(t, 1), stage, *chances] for t, stage, chances in self.scorer.take()]
+            self.scorer.close()
+            self.scorer = None
+        self.save()
+        print("\n".join(nap.summary_lines(self.info)), f"saved: {self.path}", sep="\n")
+        if why != "closed":
+            self.show_viewer(self.path)
+
+    def show_viewer(self, path=None):
+        """The viewer, on the nap at `path`, or on --session, or on the newest one."""
+        self.phase, self.phase_t0 = "done", time.time()
+        self.naps = nap.list_naps(self.user)
+        if path is None and SESSION:
+            path = next((p for p in self.naps if os.path.basename(p).startswith(SESSION)), None)
+        self.nap_i = self.naps.index(path) if path in self.naps else len(self.naps) - 1
+        self.status.config(text="")
+        self.head.config(font=(FONT, 18, "bold"))
+        self.head.pack_configure(pady=(4, 2))
+        self.body.config(font=(FONT, 11), fg=DIM)
+        self.keys.pack_forget()
+        self.view.set_live(False)
+        self.view.pack(pady=(6, 0))
+        self.show_nap()
+
+    def show_nap(self):
+        if not self.naps:
+            self.head.config(text="No naps saved yet")
+            self.body.config(text=f"for {self.user}.  Record one with:  python xm20.py nap")
+            self.view.pack_forget()
+            self.foot.config(text="Esc closes")
+            return
+        info, raw_t, raw_v = nap.load_nap(self.naps[self.nap_i])
+        started = datetime.fromisoformat(info["started"])
+        self.head.config(text=f"Nap of {started:%a} {started.day} {started:%b %Y}, {started:%H:%M}"
+                              + ("  (simulated)" if info.get("sim") else ""))
+        lines = nap.summary_lines(info)
+        self.body.config(text="  ".join(lines[:2]) + ("" if info.get("finished", True) else "  Not finished: it was cut off."))
+        self.view.show(info, raw_t, raw_v)
+        more = f"Up / Down  other naps ({self.nap_i + 1} of {len(self.naps)})      " if len(self.naps) > 1 else ""
+        self.foot.config(text="Click the top picture, or Left / Right: move through the nap      " + more + "Esc  close")
+
+    # ------------------------------------------------------------ saving
+    def snapshot(self):
+        n = min(len(self.raw_t), len(self.raw_v))
+        info = {
+            "version": 1, "user": self.user, "name": self.name, "sim": SIM,
+            "started": datetime.fromtimestamp(self.t_start).isoformat(timespec="seconds"),
+            "t_start": round(self.t_start, 3), "t_end": round(self.t_end or time.time(), 3),
+            "finished": self.t_end is not None, "ended_by": self.ended_by,
+            "minutes_set": self.minutes, "alarm_t": self.alarm_t and round(self.alarm_t, 3),
+            "wake_t": self.wake_t and round(self.wake_t, 3),
+            "tick_gap_s": list(TICK_GAP), "response_s": nap.RESPONSE_S, "tick_volume": round(self.volume, 4),
+            "sound": self.sound.device, "ticks": [round(t, 3) for t in self.ticks],
+            "presses": [round(t, 3) for t in self.presses], "contact": list(self.contact),
+            "band": dict(self.stream.device_info),
+            "live": [list(r) for r in self.live], "live_model": "ez6" if self.live else None,
+        }
+        return info, self.raw_t[:n], self.raw_v[:n], list(self.es)
+
+    def save(self, background=False):
+        """Write the nap as it stands. During the nap this runs beside the window, so a tick is never late."""
+        info, raw_t, raw_v, es = self.snapshot()
+        self.save_n = n = self.save_n + 1
+
+        def write():
+            with self.saving:
+                if n == self.save_n or background is False:      # never let an older copy land on a newer one
+                    self.path = nap.save_nap(self.user, self.name, info, raw_t, raw_v, es)
+        self.info = info
+        if background:
+            threading.Thread(target=write, daemon=True).start()
+        else:
+            write()
+
+    # ------------------------------------------------------------ input
+    def press(self, now):
+        if not self.presses or now - self.presses[-1] >= PRESS_GAP_S:
+            self.presses.append(now)
+
+    def on_click(self, _e):
+        if self.phase in ("nap", "alarm"):
+            self.on_key(None)
+
+    def on_key(self, e):
+        now, key = time.time(), e.keysym if e is not None else ""
+        if self.phase == "setup":
+            if key == "Escape":
+                self.close()
+            elif key in ("t", "T"):
+                self.sound.tick(self.volume)
+            elif key in ("Up", "Down"):
+                self.volume = min(1.0, max(0.005, self.volume * (1.3 if key == "Up" else 1 / 1.3)))
+                self.sound.tick(self.volume)
+                self.show_setup()
+            elif key in ("Left", "Right"):
+                m = self.minutes + (5 if key == "Right" else -5)
+                self.minutes = 0 if m < MIN_MINUTES else min(MAX_MINUTES, m)
+                self.show_setup()
+            elif key in ("v", "V"):
+                self.live_view = not self.live_view
+                if self.live_view:
+                    self.start_scorer()
+                self.show_setup()
+            elif key in ("space", "Return", "KP_Enter"):
+                self.start_nap()
+        elif self.phase == "nap":
+            if key == "Escape":
+                self.end_nap("esc")
+            else:
+                self.press(now)
+        elif self.phase == "alarm":
+            self.press(now)
+            self.end_nap("alarm")
+        elif self.phase == "done":
+            if key == "Escape":
+                self.close()
+            elif key in ("Left", "Right"):
+                self.view.move(VIEW_S / 2 if key == "Right" else -VIEW_S / 2)
+            elif key in ("Up", "Down") and len(self.naps) > 1:
+                self.nap_i = (self.nap_i + (1 if key == "Down" else -1)) % len(self.naps)
+                self.show_nap()
+
+    def close(self):
+        if self.phase in ("nap", "alarm"):
+            self.end_nap("closed")
+        keep_awake(False)
+        if self.scorer is not None:
+            self.scorer.close()
+        if self.sound:
+            self.sound.close()
+        if self.stream:
+            self.stream.stop()
+        self.destroy()
+
+    # ------------------------------------------------------------ the clock
+    def loop(self):
+        now = time.time()
+        if self.phase == "setup":
+            text, colour, connected, _ = connection_status(self.stream)
+            if self.live_view and self.scorer is not None:
+                text += "      ezscore-f: " + {"loading": "loading, about a minute", "ready": "ready"}.get(
+                    self.scorer.state, self.scorer.error)
+            self.status.config(text=text, fg=colour)
+            if AUTO and connected and now - self.phase_t0 > 1.5:
+                self.start_nap()
+        elif self.phase in ("nap", "alarm"):
+            text, colour, connected, contact = connection_status(self.stream)
+            el = now - self.t_start
+            if self.phase == "nap":
+                if self.live_view:
+                    self.status.config(text=text, fg=colour)
+                else:
+                    self.status.config(text="" if connected else "band not connected", fg=NIGHT_FG)
+                self.head.config(text=nap.clock(el))
+                if self.minutes and el >= self.minutes * 60:
+                    self.start_alarm(now)
+                elif el >= MAX_HOURS * 3600:
+                    self.end_nap("limit")
+                elif now >= self.next_tick:
+                    self.ticks.append(now)
+                    self.sound.tick(self.volume)
+                    self.next_tick = now + self.rng.uniform(*TICK_GAP)
+                    if AUTO and el < self.minutes * 30:          # the fake sleeper answers for the first half
+                        self.auto_due.append(now + 0.4)
+            elif now >= self.next_alarm:
+                self.sound.alarm(self.alarm_volume)
+                self.alarm_volume = min(1.0, self.alarm_volume * ALARM_GROW)
+                self.next_alarm = now + ALARM_EVERY_S
+            if self.phase != "done" and now >= self.next_contact:
+                self.contact.append([round(now, 1), contact if connected else "off", round(self.stream.hum(), 1)])
+                self.next_contact = now + CONTACT_EVERY_S
+            if self.phase != "done" and now >= self.next_save:
+                self.save(background=True)
+                self.next_save = now + SAVE_EVERY_S
+            if self.live_view and self.phase != "done":
+                if self.scorer is not None:
+                    self.live += [[round(t, 1), stage, *chances] for t, stage, chances in self.scorer.take()]
+                self.view.set_reading(*self.reading_text(now))
+                if now >= self.next_draw:
+                    self.draw_live(now)
+                    self.next_draw = time.time() + LIVE_DRAW_S       # counted from the end of the drawing
+            if AUTO and self.phase == "nap" and self.auto_due and now >= self.auto_due[0]:
+                self.auto_due.pop(0)
+                self.press(now)
+            if AUTO and self.phase == "alarm" and now - self.phase_t0 > 1.0:
+                self.on_key(None)
+        elif self.phase == "done" and AUTO:
+            self.close()
+            return
+        self.after(40, self.loop)
+
+
+def main():
+    app = NapApp()
+    try:
+        app.mainloop()
+    finally:
+        keep_awake(False)
+        if app.scorer is not None:
+            app.scorer.close()
+        if app.sound:
+            app.sound.close()
+        if app.stream:
+            app.stream.stop()
+
+
+if __name__ == "__main__":
+    main()

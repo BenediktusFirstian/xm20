@@ -256,8 +256,9 @@ class CommandLines(unittest.TestCase):
     def test_apps_and_tools_are_separate(self):
         from xm20 import cli
         self.assertEqual(set(cli.APPS), {"viewer", "collect", "collect1", "focus", "drone", "adapt", "flappy",
-                                         "breathe"})
-        self.assertEqual(set(cli.TOOLS), {"train", "report", "models", "relabel", "scan"})
+                                         "breathe", "nap", "nap_viewer"})
+        self.assertEqual(set(cli.TOOLS), {"train", "report", "models", "relabel", "scan", "napscore",
+                                          "ezscore-setup"})
 
     def test_a_command_on_the_wrong_line_says_where_it_is(self):
         import contextlib

@@ -173,7 +173,12 @@ contact the EEG outcome is at luck level, so ratings and typing scores would hav
 | Labels inside one task | Built (`collect1`), no real session yet |
 | Honest validation, muscle and blink handling | Built ([2. ML in EEG](2%20ML%20in%20EEG.md)) |
 | Blind on/off sound trials | Not built |
-| Break and nap prompts by the clock, plain nap timer | Not built |
+| Break and nap prompts by the clock, plain nap timer | Prompts not built. The nap recorder's alarm is a plain timer |
+| Nap recorder: raw EEG with a tick every 20 to 30 s answered by a key press | Built (`nap`), no real nap yet |
+| Nap viewer: the recorded signal as a frequency picture, the ticks, and 30 s of the signal itself | Built (`nap`, `nap --show`) |
+| Live view during a nap: the same graphs as the signal comes in, with ezscore-f's reading every 10 s | Built (`nap`, key `V`, and alone as `nap_viewer`), reading unchecked on this band |
+| ezscore-f, a ready-made sleep scorer, checked against those key presses | Built as a terminal side test (`napscore`), no real nap yet. A stage chart was built and removed on 2026-12-02 |
+| Waking timed by sleep, against the plain timer | Not built |
 | Screen direction in adapt | Unchanged, by the owner's specification |
 | Sound controlled by level, with silence as a condition | Not built |
 | "Would act" logging, concealed arms, outcomes outside the EEG | Not built |
