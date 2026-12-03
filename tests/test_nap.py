@@ -2,6 +2,7 @@
 
     python -m unittest discover tests
 """
+import json
 import os
 import sys
 import tempfile
@@ -191,6 +192,35 @@ class Files(unittest.TestCase):
             with open(nap.SETTINGS, "w") as fh:
                 fh.write("not json")
             self.assertEqual((nap.load_settings(), nap.load_volume()), ({}, nap.DEFAULT_VOLUME))
+
+
+class Track(unittest.TestCase):
+    """What the viewer's two ezscore-f graphs are drawn from."""
+
+    def test_readings_laid_out_for_drawing(self):
+        c = [0.1, 0.2, 0.3, 0.1, 0.2, 0.1]
+        rows = [[1030, 5, *c], [1040, 5, *c], [1050, 1, *c], [1200, 2, *c]]      # then 150 s without a reading
+        s, stage, chances = sleepscore.reading_track(rows, 1000)
+        self.assertEqual(list(s[:4]), [0, 30, 40, 50])                           # the first reading reaches back 30 s
+        self.assertTrue(np.isnan(s[4]) and np.isnan(stage[4]) and np.isnan(chances[4]).all())      # the break
+        self.assertEqual(list(s[5:]), [170, 200])
+        self.assertEqual([stage[0], stage[3], stage[5], stage[6]], [5, 1, 2, 2])
+        self.assertTrue(np.allclose(chances[[0, 3, 6]], c))
+
+    def test_no_readings(self):
+        s, stage, chances = sleepscore.reading_track([], 0)
+        self.assertEqual((s.shape, stage.shape, chances.shape), ((0,), (0,), (0, 6)))
+
+    def test_saved_score_is_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nap_json = os.path.join(tmp, "20261202_140000.nap.json")
+            self.assertIsNone(sleepscore.load_result(nap_json))                  # never scored
+            result = {"stages": [5, 2], "probs": [[0] * 6, [0] * 6], "usable": [True, True]}
+            for text, want in ((json.dumps(result), result), ("{", None), ('{"stages": [5]}', None),
+                               (json.dumps({**result, "usable": [True]}), None)):
+                with open(sleepscore.result_path(nap_json), "w") as fh:
+                    fh.write(text)
+                self.assertEqual(sleepscore.load_result(nap_json), want)
 
 
 class Compare(unittest.TestCase):

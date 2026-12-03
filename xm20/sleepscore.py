@@ -193,6 +193,35 @@ def score(nap_json, model="ez6", timeout=1800):
     return result
 
 
+def load_result(nap_json, model="ez6"):
+    """What score() saved for this nap, or None when it was never scored or the file cannot be read."""
+    try:
+        with open(result_path(nap_json, model), encoding="utf-8") as fh:
+            r = json.load(fh)
+        return r if len(r["stages"]) == len(r["probs"]) == len(r["usable"]) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def reading_track(readings, t0, epoch_s=nap.EPOCH_S):
+    """Readings laid out for drawing against time. readings: [time, stage, six chances], rising in time, each
+    one about the epoch_s seconds before its time; t0: the time that is 0 on the graph.
+    Returns (s, stage, chances): seconds from t0, the stage and the six chances, one row per point. A run of
+    readings begins with one more point, epoch_s before its first reading and with that reading's values, so
+    that even a single reading has a width. Runs more than epoch_s apart are separated by a row of NaN, where
+    a drawing breaks."""
+    rows, before = [], None
+    for when, stage, *chances in readings:
+        if before is None or when - before > epoch_s:
+            if rows:
+                rows.append([np.nan] * 8)
+            rows.append([when - epoch_s - t0, stage, *chances])
+        rows.append([when - t0, stage, *chances])
+        before = when
+    out = np.array(rows, float).reshape(-1, 8)
+    return out[:, 0], out[:, 1], out[:, 2:]
+
+
 class LiveScorer:
     """ezscore-f kept loaded in its own Python, for a reading while a nap is still being recorded.
 

@@ -40,6 +40,8 @@ The tools (tools.py, or `xm20-tools` after `pip install -e .`):
   python tools.py napscore [user]     a side test: score the newest nap with the ezscore-f sleep scorer and print
                                       its stages beside the key presses
   python tools.py ezscore-setup       build the separate Python 3.11 environment ezscore-f needs, once
+  python tools.py pretrained-setup    build the separate environment for the SingLEM and BrainFlow readings, once
+  python tools.py pretrained-train [user]   train the person's SingLEM classifier now and print its score
 """
 import importlib
 import sys
@@ -68,6 +70,8 @@ TOOLS = {
     "scan": ("xm20.apps.scan", "main", None),
     "napscore": ("xm20.sleepscore", "cli", ["score"]),
     "ezscore-setup": ("xm20.sleepscore", "cli", ["setup"]),
+    "pretrained-setup": ("xm20.pretrained", "cli", ["setup"]),
+    "pretrained-train": ("xm20.pretrained", "cli", ["train"]),
 }
 SCRIPT = {id(APPS): "xm20.py", id(TOOLS): "tools.py"}
 

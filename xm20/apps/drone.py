@@ -4,6 +4,7 @@ xm20.py drone - watch your focus as a drone's height.  More focus = higher.
   python xm20.py drone               # asks whose data to use first (last user pre-filled)
   python xm20.py drone --user alice  # skip the name screen
   python xm20.py drone --sim         # synthetic EEG: hold SPACE to make the fake brain "focus"
+  python xm20.py drone --model singlem     # start on another model: svm (default), nocal, singlem or brainflow
 
 What you see
   A viewer, not a game: the drone flies on by itself and its height follows the person's smoothed focus
@@ -13,13 +14,23 @@ What you see
   every 15 s. The left scale names the four focus levels; the top bar shows the current level, how long it has
   held, and the share of time in each level since the session started.
   The estimate updates once a second and is smoothed, so the drone answers in two to four seconds.
+
+Which model flies it (M, or Up / Down on the name screen)
+  your focus model   the default, as above
+  no calibration     a fixed formula against this session's own average (xm20/rawfocus.py); silent for 30 s
+  SingLEM            a model trained on other people's EEG, plus a classifier fitted on your own sessions
+  BrainFlow          BrainFlow's ready-made mindfulness score, as shipped
+  The last two need  python tools.py pretrained-setup  once (xm20/pretrained.py); on Ben's sessions they read
+  focus worse than the focus model (SingLEM 65%, BrainFlow's score no better than a coin, focus model 70%).
+  Changing the model starts a fresh view: the trail and the time shares belong to one model.
   Seconds with a clench or poor contact hold the last estimate. The view stops while the band is
   disconnected or still waiting for its first estimate.
 
 Controls
-  U  change person      K  keyboard demo (Up / Down fly, no band)      P  pause      Esc  quit
+  U  change person      M  next model      K  keyboard demo (Up / Down fly, no band)      P  pause      Esc  quit
   Space  --sim only: hold to "focus"
-Name screen: type a name, Tab cycles through known users, Enter confirms (empty = the shared 'user').
+Name screen: type a name, Tab cycles through known users, Up / Down pick the model, Enter confirms
+(empty = the shared 'user').
 """
 import math
 import random
@@ -32,6 +43,8 @@ from xm20.stream import XM20Stream
 from xm20.profile import current_user, set_current, SHARED, is_shared
 from xm20.focus_model import (FocusClassifier, extract_row, LEVELS, level_index, slug,
                               known_users, user_summary, SOURCE_LABELS)
+from xm20.rawfocus import RawFocus, WARMUP_S
+from xm20 import pretrained
 from xm20.ui import LEVEL_COLORS, connection_status
 
 
@@ -43,6 +56,11 @@ def arg(flag, default=None):
 
 SIM = "--sim" in sys.argv
 ARG_USER = arg("--user")           # given: skip the name screen
+MODELS = ("svm", "nocal", "singlem", "brainflow")
+MODEL_NAMES = {"svm": "your focus model", "nocal": "no calibration", "singlem": "SingLEM", "brainflow": "BrainFlow"}
+ARG_MODEL = arg("--model", "svm")
+if ARG_MODEL not in MODELS:
+    sys.exit(f"--model must be one of: {', '.join(MODELS)}")
 NAME_MAX = 24
 
 W, H = 1000, 640
@@ -62,6 +80,12 @@ KB_RATE = 0.55                     # keyboard mode: altitude units per second
 LEVEL_NAMES = [n for n, _ in LEVELS]
 # The model was trained with the eyes open on a mental task. Closed eyes raise alpha, which it reads as relaxing.
 HOW_TO = "Keep your eyes open and on the drone."
+NAME_NOTES = {
+    "svm": "the person's own focus model, else the shared one, else the band's attention score",
+    "nocal": "a fixed formula against this session's own average; no model, silent for the first 30 s",
+    "singlem": "trained on other people's EEG, then fitted to this person's collect sessions",
+    "brainflow": "BrainFlow's ready-made score, as shipped; no better than a coin on Ben's sessions",
+}
 ZONE = [pygame.Color(LEVEL_COLORS[n]) for n in LEVEL_NAMES]
 
 WHITE = pygame.Color(245, 246, 250)
@@ -95,6 +119,8 @@ class Viewer:
         self.paused = False
         self.connected = False
         self.hold = False
+        self.model_key = self.name_model = ARG_MODEL    # name_model: the pick on the name screen, loaded on Enter
+        self.link = None              # the SingLEM / BrainFlow process: started when one of them is first chosen
         self.set_user(user)
         self.state = "view"
         if ask_name:
@@ -104,7 +130,49 @@ class Viewer:
     def set_user(self, name):
         """Load this person's data (see focus_model.pick_source) and start a fresh view."""
         self.user = slug(name)
-        self.clf = FocusClassifier(self.user)
+        if self.link is not None:                       # SingLEM's classifier belongs to one person
+            self.link.close()
+            self.link = None
+        self.models = {"svm": FocusClassifier(self.user), "nocal": RawFocus()}
+        self.set_model(self.model_key)
+
+    def set_model(self, key):
+        """Fly on this model from now on, with a fresh trail and fresh time shares."""
+        self.model_key = key
+        if key in pretrained.KEYS and self.link is None:
+            self.link = pretrained.LiveModels(self.user)
+            for k in pretrained.KEYS:
+                self.models[k] = pretrained.ModelFocus(self.link, k)
+        self.fresh_view()
+
+    def next_model(self, step=1):
+        self.set_model(MODELS[(MODELS.index(self.model_key) + step) % len(MODELS)])
+
+    @property
+    def clf(self):
+        return self.models[self.model_key]
+
+    def model_label(self):
+        """What the reading comes from, short enough for the left panel."""
+        if self.model_key == "svm":
+            return SOURCE_LABELS[self.clf.source]
+        return MODEL_NAMES[self.model_key] + (" score" if self.model_key == "brainflow" else "")
+
+    def model_line(self):
+        """One line on the chosen model, for the name screen and the terminal."""
+        if self.model_key == "nocal":
+            return "a fixed formula against this session's own average; no model"
+        return self.clf.describe()[0] if self.model_key in pretrained.KEYS else ""
+
+    def wait_text(self):
+        """What the view is waiting for when the model has no estimate yet."""
+        if self.model_key == "nocal" and self.clf.warming:
+            return f"no calibration: learning your average, {max(WARMUP_S - self.clf.stats.seen, 0)} s to go"
+        if self.model_key in pretrained.KEYS:
+            return self.clf.waiting or "reading your signal..."
+        return "reading your signal..."
+
+    def fresh_view(self):
         self.last_row_t = 0.0
         self.artifact = False
         self.trail = []
@@ -114,13 +182,19 @@ class Viewer:
 
     def ask_name(self):
         self.state = "name"
+        self.name_model = self.model_key
         self.name_buf = "" if is_shared(self.user) else self.user
         self.name_info = user_summary(self.name_buf)
         self.name_pick = -1
 
     def name_key(self, ev):
         """Keys on the name screen. Returns True once a name is confirmed."""
+        if ev.key in (pygame.K_UP, pygame.K_DOWN):
+            step = 1 if ev.key == pygame.K_DOWN else -1
+            self.name_model = MODELS[(MODELS.index(self.name_model) + step) % len(MODELS)]
+            return False
         if ev.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            self.model_key = self.name_model
             self.set_user(self.name_buf.strip() or SHARED)      # no name: the shared "user"
             if not is_shared(self.user):
                 set_current(self.user)                 # the other apps pre-fill this name next time
@@ -150,7 +224,10 @@ class Viewer:
 
     @property
     def waiting(self):
-        return not self.keyboard and (not self.connected or self.clf.p is None)
+        if self.keyboard:
+            return False
+        stale = self.model_key in pretrained.KEYS and bool(self.clf.waiting)     # its process stopped answering
+        return not self.connected or self.clf.p is None or stale
 
     def shown_level(self):
         """Index of the level to show: the classifier's (with its hysteresis and dwell), or the keyboard's."""
@@ -170,8 +247,13 @@ class Viewer:
             self.last_row_t = now
             row = extract_row(self.s, now)
             if row:
-                self.clf.update(row)
                 self.artifact = bool(row["artifact"])
+                self.models["svm"].update(row)          # every model keeps running, so a switch is instant
+                self.models["nocal"].update(row)
+                if self.link is not None:
+                    self.link.submit(self.s, now, self.artifact)
+                    for k in pretrained.KEYS:
+                        self.models[k].poll()
 
         # drone: damped spring toward the focus value
         acc = SPRING_K * (self.target - self.alt) - SPRING_D * self.vel
@@ -338,7 +420,7 @@ def draw_panel(screen, art, g):
     panel = pygame.Surface((PANEL_W, H - HUD_H), pygame.SRCALPHA)
     panel.fill((30, 39, 46, 215))
     screen.blit(panel, (0, HUD_H))
-    src = "" if g.state == "name" else "keyboard demo" if g.control == "keyboard" else SOURCE_LABELS[g.control]
+    src = "" if g.state == "name" else "keyboard demo" if g.control == "keyboard" else g.model_label()
     art.text(screen, "FOCUS", art.f_mid, WHITE, topleft=(16, ALT_BOT + 8))
     art.text(screen, src, art.f_small, DIM, topleft=(16, ALT_BOT + 32))
     bounds = [0.0] + [thr for _, thr in LEVELS[1:]] + [1.0]
@@ -384,8 +466,8 @@ def draw_hud(screen, art, g):
     art.text(screen, g.summary(), art.f_small, DIM, midright=(W - 16, 45))
 
 
-def card(screen, art, lines, h):
-    rect = pygame.Rect(0, 0, 560, h)
+def card(screen, art, lines, h, w=560):
+    rect = pygame.Rect(0, 0, w, h)
     rect.center = (PANEL_W + (W - PANEL_W) // 2, (HUD_H + GROUND_Y) // 2)
     shade = pygame.Surface(rect.size, pygame.SRCALPHA)
     shade.fill((30, 39, 46, 225))
@@ -413,30 +495,39 @@ def draw_overlay(screen, art, g):
             lines.append((text, art.f_txt, ZONE[3] if ok else DIM))
         use = SOURCE_LABELS[info["source"]]
         lead = "no name: " if not g.name_buf.strip() else "new: " if info["new"] else ""
-        lines.append((f"{lead}using {use}", art.f_mid, WHITE if info["source"] != "attention" else ZONE[1]))
+        if g.name_model == "svm":
+            lines.append((f"{lead}using {use}", art.f_mid, WHITE if info["source"] != "attention" else ZONE[1]))
+        else:
+            lines.append((f"{lead}flying on {MODEL_NAMES[g.name_model]}", art.f_mid, WHITE))
+        lines.append(("", art.f_small, WHITE))
+        lines.append(("model:   " + "   ".join(f"[ {MODEL_NAMES[k]} ]" if k == g.name_model else MODEL_NAMES[k]
+                                                 for k in MODELS), art.f_small, WHITE))
+        lines.append((NAME_NOTES[g.name_model], art.f_small, DIM))
         users = known_users()
         lines.append(("", art.f_small, WHITE))
         lines.append((("known: " + "  ".join(users[:6]) + "   (Tab)") if users else "no saved users yet", art.f_small, DIM))
         lines.append(("type a name, then ENTER  (empty = 'user', everyone's shared data)", art.f_small, DIM))
-        card(screen, art, lines, 360)
+        lines.append(("Up / Down: pick the model", art.f_small, DIM))
+        card(screen, art, lines, 440, 640)
         return
     if g.paused:
         banner(screen, art, "PAUSED   (P to continue)", WHITE)
     elif not g.keyboard and not g.connected:
         banner(screen, art, "band disconnected - waiting", RED)
     elif g.waiting:
-        banner(screen, art, "reading your signal...", WHITE)
+        banner(screen, art, g.wait_text(), WHITE)
     if not g.keyboard:
         art.text(screen, HOW_TO, art.f_small, WHITE, midleft=(PANEL_W + 16, H - 14))
-    art.text(screen, "U change person    K keyboard demo    P pause    Esc quit", art.f_small, WHITE,
+    art.text(screen, "U change person    M model    K keyboard demo    P pause    Esc quit", art.f_small, WHITE,
              midright=(W - 16, H - 14))
 
 
 def banner(screen, art, s, col):
-    rect = pygame.Rect(0, 0, 420, 44)
+    font = art.f_mid if art.f_mid.size(s)[0] <= W - PANEL_W - 80 else art.f_small
+    rect = pygame.Rect(0, 0, max(420, font.size(s)[0] + 40), 44)
     rect.center = (PANEL_W + (W - PANEL_W) // 2, HUD_H + 40)
     pygame.draw.rect(screen, INK, rect, border_radius=6)
-    art.text(screen, s, art.f_mid, col, center=rect.center)
+    art.text(screen, s, font, col, center=rect.center)
 
 
 def draw(screen, art, g, now):
@@ -460,8 +551,8 @@ def main():
     g = Viewer(stream, ARG_USER or current_user() or SHARED, ask_name=not ARG_USER)
 
     def announce():
-        pygame.display.set_caption(f"{caption}  -  {g.user}")
-        print(g.clf.describe()[0])
+        pygame.display.set_caption(f"{caption}  -  {g.user}  -  {MODEL_NAMES[g.model_key]}")
+        print(g.model_line() or g.clf.describe()[0])
 
     if ARG_USER:
         announce()
@@ -478,6 +569,10 @@ def main():
                 elif g.state == "name":
                     if g.name_key(ev):
                         announce()
+                elif ev.key == pygame.K_m:
+                    g.keyboard = False
+                    g.next_model()
+                    announce()
                 elif ev.key == pygame.K_u:
                     g.keyboard = False
                     g.paused = False
@@ -494,9 +589,11 @@ def main():
         draw(screen, art, g, now)
         pygame.display.flip()
     stream.stop()
+    if g.link is not None:
+        g.link.close()
     pygame.quit()
     if g.state != "name" and g.vt > 0:
-        print(f"{g.user}: watched {mmss(g.vt)}   {g.summary()}")
+        print(f"{g.user} ({MODEL_NAMES[g.model_key]}): watched {mmss(g.vt)}   {g.summary()}")
 
 
 if __name__ == "__main__":

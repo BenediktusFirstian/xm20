@@ -86,6 +86,8 @@ These print to the terminal and need no band, except `scan`.
 | `scan` | Lists every Bluetooth device in range, for troubleshooting |
 | `napscore` | A side test: scores a saved nap with the ezscore-f sleep scorer and prints its stages beside your key presses |
 | `ezscore-setup` | Builds the separate Python 3.11 environment ezscore-f needs, once (about 2 GB) |
+| `pretrained-setup` | Builds the separate environment for the SingLEM and BrainFlow readings in the focus app and the drone, once (about 1 GB) |
+| `pretrained-train` | Trains your SingLEM classifier now and prints its score (the apps do it by themselves) |
 
 Try it without the band:
 

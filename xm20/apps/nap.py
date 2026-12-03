@@ -21,19 +21,23 @@ Before the nap: T plays the tick, Up / Down set its volume (kept for next time),
 Set the tick so that you hear it clearly but would sleep through it. During the nap the screen is black, the
 computer is kept awake, and Esc ends the nap early. The alarm starts soft and grows; any key stops it.
 
-The viewer, after the nap and with --show. It shows the recording:
-  top     the whole nap as a picture of its frequencies: time runs left to right, 0 to 30 Hz bottom to top,
-          and a brighter spot means more of that frequency then
-  rows    one dot per tick, filled when you answered it, with a line where the answers stopped; and, when the
-          nap was recorded with the live view, a strip of what ezscore-f said as it ran
-  bottom  30 seconds of the signal itself, with drift and mains hum taken out, at the place marked on the top
-          picture. Click the top picture, or press Left / Right, to move it; the ticks and key presses in
-          those 30 seconds are marked.
+The viewer, after the nap and with --show. It is laid out like the figures ezscore makes of a night:
+  chances  the chance ezscore-f gives each stage at each moment, stacked: N1 at the bottom, then N2, N3, REM,
+           awake and artifact, each in its own colour
+  stages   the stage it picked, on one row per stage, with a thin line joining the rows
+  picture  the whole nap as a picture of its frequencies: time runs left to right, 0 to 30 Hz bottom to top,
+           blue for little of a frequency, through yellow, to dark red for much of it
+  ticks    one dot per tick, filled when you answered it, with a line where the answers stopped
+  bottom   30 seconds of the signal itself, with drift and mains hum taken out, at the place marked on the
+           picture. Click the graphs, or press Left / Right, to move it; the ticks and key presses in those
+           30 seconds are marked.
+The two ezscore-f graphs show what python tools.py napscore saved for the nap or, when it was never scored,
+the readings made while the nap ran (live view, below). A nap with neither shows the other graphs alone.
 Up / Down go through the saved naps.
 
 The live view, during the nap. V on the start screen (or --live) swaps the black screen for the same graphs,
-drawn as the signal comes in: the frequency picture growing to the right, the ticks, the newest 30 seconds of
-signal, and above them what the ezscore-f sleep scorer says about the last 30 seconds (awake, N1, N2, N3, REM
+drawn as the signal comes in: ezscore-f's two graphs and the frequency picture growing to the right, the
+ticks, the newest 30 seconds of signal, and above them in words what the ezscore-f sleep scorer says about the last 30 seconds (awake, N1, N2, N3, REM
 or artifact, with how sure it is), read again every 10 seconds. The choice is kept for next time. It needs
 ezscore-f (python tools.py ezscore-setup), which takes about a minute to load after V is pressed; without it
 the live view shows the signal alone. The readings are that scorer's guess from this band's one channel and
@@ -53,9 +57,9 @@ import time
 import tkinter as tk
 from datetime import datetime
 
+import matplotlib
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
-from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
@@ -101,20 +105,31 @@ SR = 44100
 NIGHT_BG, NIGHT_FG = "#000000", "#2b2b2b"    # during the nap: a black screen with text just visible
 
 VIEW_S = 30.0              # the viewer's lower graph shows this much signal
-SIGNAL_C = "#3987e5"
-# strength in the frequency picture: one colour, from the background up to nearly white
-STRENGTH = LinearSegmentedColormap.from_list("strength", [BG, "#1f4f8f", SIGNAL_C, "#dbe9ff"])
+SIGNAL_C = "#b9c3cf"       # the signal itself: no colour of its own, the colours belong to the stages
+# strength in the frequency picture, in the colours of ezscore's own figures: blue for little of a frequency,
+# through yellow, to dark red for much of it
+STRENGTH = matplotlib.colormaps["Spectral_r"].copy()
 STRENGTH.set_bad(PANEL)    # where the band sent nothing
+# where the graphs sit in the figure, as (bottom, height): with ezscore-f's two graphs above the frequency
+# picture (True), and without them, for a nap that has no reading (False)
+GRAPH_X, GRAPH_W = 0.09, 0.89
+BOXES = {True: {"prob": (0.82, 0.125), "hyp": (0.625, 0.165), "spec": (0.385, 0.21), "ticks": (0.325, 0.045),
+                "trace": (0.065, 0.125)},
+         False: {"spec": (0.585, 0.39), "ticks": (0.51, 0.06), "trace": (0.07, 0.2)}}
 # the live view
 LIVE_DRAW_S = 2.0          # the graphs are redrawn this often
 LIVE_SCORE_S = 10.0        # ezscore-f is asked for a reading this often
 LIVE_MIN_WIDTH_S = 300.0   # the time axis starts 5 minutes wide and grows from there
 LIVE_STALE_S = 45.0        # a reading older than this is no longer shown as "now"
-# ezscore-f's stages: colour only groups them (awake, REM, the other sleep stages), three colours that stay apart
-# for colour-blind readers on this background; the reading in words says which stage it is
-AWAKE_C, REM_C, SLEEP_C = "#c98500", "#d55181", "#3987e5"
-EZ_COLOUR = {5: AWAKE_C, 4: REM_C, 1: SLEEP_C, 2: SLEEP_C, 3: SLEEP_C, 6: GREY}
-EZ_LEGEND = [(AWAKE_C, "awake"), (REM_C, "REM"), (SLEEP_C, "sleep (N1, N2, N3)"), (GREY, "artifact")]
+# ezscore-f's stages, drawn as in its own figures: the chance of each stage stacked from N1 at the bottom to
+# artifact at the top, and under it the stage it picked, on one row per stage. The four sleep stages have the
+# figure's hues (purple, orange, blue, green), stepped for this dark background so that neighbours in the stack
+# stay apart for colour-blind readers; awake and artifact are a pale and a mid grey. Orange and green are close
+# for some readers, which is why the row, not the colour alone, says which stage it is.
+EZ_COLOUR = {1: "#a05fd0", 2: "#d9741a", 3: "#3987e5", 4: "#1f9e6e", 5: "#e4e8ee", 6: "#7c8896"}
+EZ_STACK = [(1, "N1"), (2, "N2"), (3, "N3"), (4, "REM"), (5, "awake"), (6, "artifact")]      # bottom to top
+EZ_LEVEL = {3: 0, 2: 1, 1: 2, 4: 3, 5: 4, 6: 5}                                               # the stage's row
+EZ_ROWS = ["N3", "N2", "N1", "REM", "awake", "artifact"]                                      # rows, bottom to top
 EZ_NAME = {5: "awake", 1: "N1, the lightest sleep", 2: "N2, light sleep", 3: "N3, deep sleep", 4: "REM",
            6: "artifact (it cannot tell)"}
 EZ_ORDER = [(5, "awake"), (1, "N1"), (2, "N2"), (3, "N3"), (4, "REM"), (6, "artifact")]      # for the line of chances
@@ -199,20 +214,22 @@ def keep_awake(on):
 
 # ------------------------------------------------------------------------------------------------ the viewer
 class SignalView(tk.Frame):
-    """One nap, finished or still being recorded: its frequencies over the whole nap, a dot per tick, the
-    ezscore-f readings made while it ran, and VIEW_S seconds of the signal itself. For a finished nap those
-    seconds are at the place picked on the top picture; for a running one they are the newest."""
-    HELP = "Top: brighter = more of that frequency at that time.      Dots: filled = tick answered, ring = tick missed."
+    """One nap, finished or still being recorded, laid out like ezscore's own figures: the chance ezscore-f
+    gives each sleep stage, the stage it picked, the nap's frequencies, a dot per tick, and VIEW_S seconds of
+    the signal itself. For a finished nap those seconds are at the place picked on the graphs above; for a
+    running one they are the newest. A nap without any ezscore-f reading shows the last three alone."""
+    HELP = "Picture: red = much of that frequency then, blue = little.      Dots: filled = tick answered, ring = tick missed."
 
     def __init__(self, master):
         super().__init__(master, bg=BG)
         self.reading = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 15, "bold"))     # live only: see set_live()
         self.chances = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 10))
-        self.fig = Figure(figsize=(8.7, 4.9), dpi=100, facecolor=BG)
-        self.ax_spec = self.fig.add_axes([0.09, 0.585, 0.89, 0.39])
-        self.ax_ticks = self.fig.add_axes([0.09, 0.51, 0.89, 0.06])
-        self.ax_ez = self.fig.add_axes([0.09, 0.45, 0.89, 0.045])
-        self.ax_trace = self.fig.add_axes([0.09, 0.07, 0.89, 0.2])
+        self.fig = Figure(figsize=(8.7, 5.2), dpi=100, facecolor=BG)
+        self.axes = {name: self.fig.add_axes([GRAPH_X, y, GRAPH_W, h]) for name, (y, h) in BOXES[True].items()}
+        self.ax_prob, self.ax_hyp, self.ax_spec = self.axes["prob"], self.axes["hyp"], self.axes["spec"]
+        self.ax_ticks, self.ax_trace = self.axes["ticks"], self.axes["trace"]
+        self.upper = (self.ax_prob, self.ax_hyp, self.ax_spec, self.ax_ticks)      # these share the nap's time axis
+        self.rows, self.source = [], ""                       # the ezscore-f readings drawn, and where they are from
         self.canvas = FigureCanvasTkAgg(self.fig, master=self)
         self.canvas.get_tk_widget().config(bg=BG, highlightthickness=0)
         self.canvas.get_tk_widget().pack()
@@ -221,7 +238,8 @@ class SignalView(tk.Frame):
         self.canvas.mpl_connect("button_press_event", self.on_click)
         self.canvas.mpl_connect("motion_notify_event", self.on_move)
         self.canvas.mpl_connect("figure_leave_event", lambda e: self.readout.config(text=self.HELP))
-        self.info = self.keys = self.span = None
+        self.info = self.keys = None
+        self.span = []                                        # the marks on the picture of where the signal below is from
         self.live = False
         self.ticks_row, self.since = True, "into the nap"      # nap_viewer has no ticks and no nap: it changes these
         self.samples = (np.zeros(0), np.zeros(0, bool))       # the nap's samples as recorded, and where there are any
@@ -250,9 +268,28 @@ class SignalView(tk.Frame):
         self.reading.config(text=text)
         self.chances.config(text=detail)
 
+    def layout(self, stages):
+        """Put the graphs in place: with ezscore-f's two graphs above the frequency picture, or without them."""
+        box = dict(BOXES[stages])
+        if stages and not self.ticks_row:                      # no row of ticks: the picture takes its room
+            box["spec"] = (box["ticks"][0], sum(box["spec"]) - box["ticks"][0])
+        for name, ax in self.axes.items():
+            ax.set_visible(name in box and (name != "ticks" or self.ticks_row))
+            if name in box:
+                ax.set_position([GRAPH_X, box[name][0], GRAPH_W, box[name][1]])
+
     # ------------------------------------------------------------ one nap
-    def show(self, info, raw_t, raw_v):
+    def show(self, info, raw_t, raw_v, scored=None):
+        """scored: what napscore saved for this nap (sleepscore.load_result), if anything. It was made with the
+        whole nap in view, so a finished nap shows it rather than the readings made while the nap ran."""
         self.info, self.keys = info, nap.analyse(info)
+        if scored and not self.live:
+            self.rows = [[info["t_start"] + (k + 1) * nap.EPOCH_S, stage, *chances] for k, (stage, chances, ok)
+                         in enumerate(zip(scored["stages"], scored["probs"], scored["usable"])) if ok]
+            self.source = "scored afterwards with napscore"
+        else:
+            self.rows = info.get("live") or []
+            self.source = "live" if self.live else "as read during the nap"
         x, have = self.samples = nap.nap_samples(info, raw_t, raw_v)
         self.dur = max(len(x) / FS, 1.0)
         if self.live:                                          # only the newest part is drawn: clean just that
@@ -273,24 +310,27 @@ class SignalView(tk.Frame):
         self.draw_signal()
 
     def draw_nap(self, t, f, db):
-        """The upper graphs: the frequency picture of the whole nap, the row of ticks and the row of ezscore-f
-        readings, all against minutes into the nap."""
-        spec, row, ez, a = self.ax_spec, self.ax_ticks, self.ax_ez, self.keys
+        """The upper graphs: ezscore-f's two, the frequency picture of the whole nap and the row of ticks, all
+        against minutes into the nap."""
+        spec, row, a = self.ax_spec, self.ax_ticks, self.keys
         minutes = self.width_s / 60
-        spec.clear()
-        self.style(spec)
+        stages = self.live or bool(self.rows)
+        self.layout(stages)
+        for ax in self.upper:
+            ax.clear()
+            self.style(ax)
+            ax.set_xlim(0, minutes)
+            ax.tick_params(labelbottom=False)
+        if stages:
+            self.draw_stages()
         if db.size and np.isfinite(db).any():
             low, high = np.nanpercentile(db, [5, 99])
             spec.imshow(np.ma.masked_invalid(db), origin="lower", aspect="auto", cmap=STRENGTH, vmin=low, vmax=high,
                         extent=[(t[0] - 1) / 60, (t[-1] + 1) / 60, f[0], f[-1]], interpolation="nearest")
-        spec.set_xlim(0, minutes)
         spec.set_ylim(0, 30)
         spec.set_yticks([0, 10, 20, 30])
         spec.set_ylabel("Hz", color=DIM, fontsize=9, rotation=0, labelpad=8, va="center", ha="right")
-        spec.tick_params(labelbottom=False)
 
-        row.clear()
-        self.style(row)
         row.spines["left"].set_visible(False)
         gap_px = 800 * (self.dur / self.width_s) / max(len(a["ticks"]), 1)      # room per tick: smaller dots when crowded
         size = min(24.0, max(3.0, (0.55 * gap_px) ** 2))
@@ -298,46 +338,62 @@ class SignalView(tk.Frame):
         yes = np.array([rt is not None for rt in a["rts"]], bool)
         row.scatter(at[yes] / 60, np.zeros(int(yes.sum())), s=size, color=GREEN, linewidths=0)
         row.scatter(at[~yes] / 60, np.zeros(int((~yes).sum())), s=size, facecolors="none", edgecolors=DIM, linewidths=1)
-        row.set_xlim(0, minutes)
         row.set_ylim(-1, 1)
         row.set_yticks([])
         row.set_ylabel("ticks", color=DIM, fontsize=9, rotation=0, labelpad=8, va="center", ha="right")
-        row.tick_params(labelbottom=False)
-        row.set_visible(self.ticks_row)
 
-        ez.clear()
-        self.style(ez)
-        ez.spines["left"].set_visible(False)
-        bars, before = {}, None
-        for when, stage, *_ in self.info.get("live") or []:    # each reading colours the time since the one before
-            s1 = when - a["start"]
-            s0 = max(s1 - nap.EPOCH_S, before if before is not None else s1 - nap.EPOCH_S)
-            bars.setdefault(EZ_COLOUR.get(stage, GREY), []).append((s0 / 60, (s1 - s0) / 60))
-            before = s1
-        for colour, spans in bars.items():
-            ez.broken_barh(spans, (-1, 2), facecolors=colour, linewidth=0)
-        if bars:
-            ez.legend(handles=[Patch(color=c, label=text) for c, text in EZ_LEGEND], loc="upper right", ncol=4, frameon=False,
-                      bbox_to_anchor=(1.0, -1.25), fontsize=8, labelcolor=DIM, handlelength=1, columnspacing=1.4,
-                      borderaxespad=0)
-        else:
-            ez.text(minutes / 2, 0, "no live ezscore-f reading" + (" yet" if self.live else " in this nap"), color=DIM,
-                    fontsize=8, ha="center", va="center")
-        ez.set_xlim(0, minutes)
-        ez.set_ylim(-1, 1)
-        ez.set_yticks([])
-        ez.set_ylabel("ezscore-f", color=DIM, fontsize=9, rotation=0, labelpad=8, va="center", ha="right")
-        ez.set_xlabel(f"minutes {self.since}", color=DIM, fontsize=9, labelpad=2, loc="left")
+        last = row if self.ticks_row else spec                 # the lowest of them carries the time axis
+        last.tick_params(labelbottom=True)
+        last.set_xlabel(f"minutes {self.since}", color=DIM, fontsize=9, labelpad=2, loc="left")
+        if not stages:
+            last.annotate("no ezscore-f reading in this nap  (python tools.py napscore makes one)", xy=(1, 0),
+                          xycoords="axes fraction", xytext=(0, -19), textcoords="offset points", color=DIM,
+                          fontsize=8, ha="right", va="top")
 
         alarm = self.info["alarm_t"] - self.info["t_start"] if self.info.get("alarm_t") else None
         for s, text in ((a["onset_s"], "answers stopped"), (alarm, "alarm")):
             if s is not None:
-                for ax in (spec, row, ez):
+                spec.axvline(s / 60, color=BG, linewidth=2.6)            # a dark edge: the picture is pale in places
+                for ax in self.upper:
                     ax.axvline(s / 60, color=FG, linewidth=0.8, alpha=0.75)
                 left = s / 60 > minutes * 0.8
-                spec.text(s / 60, 29, f"{text} " if left else f" {text}", color=FG, fontsize=8, va="top",
-                          ha="right" if left else "left")
-        self.span = None
+                spec.text(s / 60, 28.5, f"{text}  " if left else f"  {text}", color=FG, fontsize=8, va="top",
+                          ha="right" if left else "left", bbox={"facecolor": BG, "edgecolor": "none", "alpha": 0.8, "pad": 1.5})
+        self.span = []
+
+    def draw_stages(self):
+        """ezscore-f's two graphs: the chance it gives each stage, stacked, and under it the stage it picked."""
+        prob, hyp = self.ax_prob, self.ax_hyp
+        s, stage, chances = sleepscore.reading_track(self.rows, self.keys["start"])
+        m, base = s / 60, np.zeros(len(s))
+        for k, _ in EZ_STACK:
+            top = base + chances[:, k - 1]
+            prob.fill_between(m, base, top, facecolor=EZ_COLOUR[k], edgecolor=BG, linewidth=0.4)
+            base = top
+        prob.set_ylim(0, 1)
+        prob.set_yticks([0, 0.5, 1])
+        prob.set_yticklabels(["0", "0.5", "1"])
+        prob.set_title(f"Chance of each stage (ezscore-f, {self.source})", loc="left", color=DIM, fontsize=9, pad=5)
+        prob.legend(handles=[Patch(color=EZ_COLOUR[k], label=name) for k, name in EZ_STACK], loc="lower right", ncol=6,
+                    frameon=False, bbox_to_anchor=(1.0, 1.0), fontsize=8, labelcolor=DIM, handlelength=1,
+                    columnspacing=1.2, borderaxespad=0.25)
+        if not len(s):
+            prob.text(0.5, 0.5, "no reading yet", transform=prob.transAxes, color=DIM, fontsize=8, ha="center", va="center")
+
+        level = np.array([EZ_LEVEL.get(v, np.nan) for v in stage], float)
+        hyp.set_yticks(range(len(EZ_ROWS)))
+        hyp.set_yticklabels(EZ_ROWS)
+        hyp.set_ylim(-0.6, len(EZ_ROWS) - 0.4)
+        hyp.tick_params(axis="y", length=0)
+        hyp.grid(axis="y", color=PANEL, linewidth=0.8)
+        hyp.set_axisbelow(True)
+        hyp.step(m, level, where="pre", color=DIM, linewidth=1)          # the thin line joins the rows
+        held = np.isfinite(level[1:]) & np.isfinite(level[:-1])           # each reading holds since the one before
+        for k, _ in EZ_STACK:                                             # one thick bar per unbroken stay in a stage
+            edges = np.flatnonzero(np.diff(np.r_[0, held & (stage[1:] == k), 0]))
+            first, end = edges[::2], edges[1::2]
+            hyp.hlines(np.full(len(first), EZ_LEVEL[k]), m[first], m[end], colors=EZ_COLOUR[k], linewidth=5,
+                       capstyle="butt")
 
     def draw_signal(self):
         """The lower graph: VIEW_S seconds of the signal around self.at, and the mark on the top picture."""
@@ -367,9 +423,10 @@ class SignalView(tk.Frame):
         ax.plot(presses, [-self.amp * 0.86] * len(presses), linestyle="none", marker="^", markersize=6, color=FG)
         for p in presses:
             ax.text(p, -self.amp * 0.86, "  key", color=DIM, fontsize=8, va="center")
-        if self.span is not None:
-            self.span.remove()
-        self.span = self.ax_spec.axvspan(start / 60, end / 60, facecolor=FG, edgecolor=FG, alpha=0.22, linewidth=0.8)
+        for mark in self.span:
+            mark.remove()
+        self.span = [self.ax_spec.axvspan(start / 60, end / 60, facecolor=FG, edgecolor="none", alpha=0.3),
+                     self.ax_spec.axvspan(start / 60, end / 60, facecolor="none", edgecolor=BG, linewidth=1.4)]
         self.canvas.draw_idle()
 
     # ------------------------------------------------------------ moving about
@@ -379,13 +436,13 @@ class SignalView(tk.Frame):
             self.draw_signal()
 
     def on_click(self, e):
-        if self.info is not None and e.inaxes in (self.ax_spec, self.ax_ticks, self.ax_ez) and e.xdata is not None:
+        if self.info is not None and e.inaxes in self.upper and e.xdata is not None:
             self.at = e.xdata * 60
             self.move(0)
 
     def on_move(self, e):
         """Read out the moment under the mouse."""
-        if self.info is None or e.inaxes not in (self.ax_spec, self.ax_ticks, self.ax_ez) or e.xdata is None:
+        if self.info is None or e.inaxes not in self.upper or e.xdata is None:
             self.readout.config(text=self.HELP)
             return
         s, a = e.xdata * 60, self.keys
@@ -396,11 +453,10 @@ class SignalView(tk.Frame):
             i = min(range(len(a["ticks"])), key=lambda k: abs(a["ticks"][k] - a["start"] - s))
             if abs(a["ticks"][i] - a["start"] - s) <= 15:
                 text += "     nearest tick: " + ("answered" if a["rts"][i] is not None else "not answered")
-        rows = self.info.get("live") or []
-        if rows:
-            j = min(range(len(rows)), key=lambda k: abs(rows[k][0] - a["start"] - s))
-            if abs(rows[j][0] - a["start"] - s) <= 20:
-                text += f"     ezscore-f said: {EZ_NAME.get(rows[j][1], '?')}"
+        after = [r for r in self.rows if r[0] - a["start"] >= s]          # the first reading that takes this moment in
+        if after and after[0][0] - a["start"] - s <= nap.EPOCH_S:
+            _, stage, *chances = after[0]
+            text += f"     ezscore-f: {EZ_NAME.get(stage, '?')} ({chances[stage - 1] * 100:.0f}%)"
         self.readout.config(text=text + ("" if self.live else "     click to see the signal here"))
 
 
@@ -428,7 +484,7 @@ class NapApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("XM20 nap recorder" + (" (simulation)" if SIM else ""))
-        self.geometry("900x740")
+        self.geometry("900x770")
         self.configure(bg=BG)
         self.user = slug(USER or current_user() or "")
         self.minutes = MINUTES
@@ -620,9 +676,9 @@ class NapApp(tk.Tk):
                               + ("  (simulated)" if info.get("sim") else ""))
         lines = nap.summary_lines(info)
         self.body.config(text="  ".join(lines[:2]) + ("" if info.get("finished", True) else "  Not finished: it was cut off."))
-        self.view.show(info, raw_t, raw_v)
+        self.view.show(info, raw_t, raw_v, sleepscore.load_result(self.naps[self.nap_i]))
         more = f"Up / Down  other naps ({self.nap_i + 1} of {len(self.naps)})      " if len(self.naps) > 1 else ""
-        self.foot.config(text="Click the top picture, or Left / Right: move through the nap      " + more + "Esc  close")
+        self.foot.config(text="Click the graphs, or Left / Right: move through the nap      " + more + "Esc  close")
 
     # ------------------------------------------------------------ saving
     def snapshot(self):

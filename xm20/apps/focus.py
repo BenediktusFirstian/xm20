@@ -25,9 +25,15 @@ and no model, only a fixed formula on the live features, read against this sessi
 is the thin blue line and the line of text under the main reading, which also says how often the two agree
 (land on the same side, focused or not). It needs its first 30 clean seconds before it says anything.
 
+Two more run beside it when their environment is installed (python tools.py pretrained-setup, see
+xm20/pretrained.py): SingLEM, a model trained on other people's EEG with a classifier fitted on your own collect
+sessions (purple line), and BrainFlow's ready-made mindfulness score, as shipped (pink line). Each has its own
+line of text with its reading, its level and how often it agrees with the main one. On Ben's sessions both read
+focus worse than the focus model (70%): SingLEM 65%, BrainFlow's score no better than a coin.
+
 Keys: 1-4 time range (2 min / 5 min / 15 min / 1 hour), R toggles the raw (unsmoothed) line, N the
-no-calibration line, Esc quits.
-Log: data/focus_log/<user>/<date>.csv, one row per second, both estimates.
+no-calibration line, S the SingLEM line, B the BrainFlow line, Esc quits.
+Log: data/focus_log/<user>/<date>.csv, one row per second, every estimate.
 """
 import collections
 import csv
@@ -42,17 +48,21 @@ from xm20.stream import XM20Stream
 from xm20.profile import current_user, set_current, SHARED, is_shared
 from xm20.focus_model import FocusClassifier, extract_row, slug, LEVELS, known_users, user_summary, SOURCE_LABELS
 from xm20.rawfocus import RawFocus, WARMUP_S
+from xm20 import pretrained
 from xm20.paths import FOCUS_LOG_DIR as LOG_DIR
-from xm20.ui import BG, FG, DIM, PANEL, ORANGE, RED, GREEN, BLUE, FONT, LEVEL_COLORS, connection_status, mmss
+from xm20.ui import BG, FG, DIM, PANEL, ORANGE, RED, GREEN, BLUE, PURPLE, FONT, LEVEL_COLORS, connection_status, mmss
 
 LEVEL_NAMES = [name for name, _ in LEVELS]
 ZONES = [(0.00, 0.30, "much distracted"), (0.30, 0.55, "distracted"), (0.55, 0.80, "focused"), (0.80, 1.00, "deep focus")]
 RANGES = [(120, "2 min"), (300, "5 min"), (900, "15 min"), (3600, "1 hour")]
 HISTORY_S = 3600
 LOG_FIELDS = ["t", "time", "p", "score", "level", "artifact", "attention", "meditation", "model", "p_nocal",
-              "level_nocal"]
+              "level_nocal", "p_singlem", "level_singlem", "p_brainflow", "level_brainflow"]
 MAIN_NAMES = {"model": "SVM model", "user_model": "shared SVM model", "attention": "band attention score"}
 NOCAL = BLUE                 # the no-calibration line and its legend
+# the estimates that run beside the main one: key, name in the legend, line colour, key that hides / shows it
+EXTRAS = [("nocal", "NO CALIBRATION", NOCAL, "n"), ("singlem", "SINGLEM", PURPLE, "s"),
+          ("brainflow", "BRAINFLOW", "#ef5777", "b")]
 
 CARD = PANEL                 # card / chart background
 RAISED = "#485460"           # active segmented-control button
@@ -88,12 +98,13 @@ class FocusApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("XM20 focus" + (" (simulation)" if SIM else ""))
-        self.geometry("1120x780")
-        self.minsize(880, 640)
+        self.geometry("1120x840")
+        self.minsize(880, 700)
         self.configure(bg=BG)
         self.stream = XM20Stream(sim=SIM).start()      # connects while the name is typed
         self.user = None
         self.clf = None
+        self.link = None
         self.closed = False
         self.log_f = None
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -163,13 +174,16 @@ class FocusApp(tk.Tk):
         self.title(f"XM20 focus  -  {self.user}" + (" (simulation)" if SIM else ""))
         self.clf = FocusClassifier(self.user)
         self.nocal = RawFocus()                              # the no-calibration estimate, for comparison
+        self.link = pretrained.LiveModels(self.user)         # SingLEM and BrainFlow, in their own Python
+        self.extra = {"nocal": self.nocal, **{k: pretrained.ModelFocus(self.link, k) for k in pretrained.KEYS}}
         self.t0 = time.time()
         self.last_row_t = 0
         self.hist = collections.deque(maxlen=HISTORY_S)      # (t, p, p_raw, artifact)
-        self.nocal_hist = collections.deque(maxlen=HISTORY_S)   # (t, p, artifact)
-        self.cmp_n = self.cmp_same = 0                       # seconds both gave a level / on the same side
-        self.sec_nocal = collections.Counter()
-        self.show_nocal = True
+        self.extra_hist = {k: collections.deque(maxlen=HISTORY_S) for k in self.extra}   # (t, p, artifact)
+        self.cmp = {k: [0, 0] for k in self.extra}           # seconds both gave a level / on the same side
+        self.sec_extra = {k: collections.Counter() for k in self.extra}
+        self.show = {k: True for k in self.extra}
+        self.link_state = None
         self.sec_total = self.sec_art = 0
         self.sec_level = collections.Counter()
         self.deep_streak = self.best_deep = 0
@@ -189,8 +203,9 @@ class FocusApp(tk.Tk):
             self.bind(str(i + 1), lambda e, i=i: self.set_range(i))
         self.bind("<r>", lambda e: self.toggle_raw())
         self.bind("<R>", lambda e: self.toggle_raw())
-        self.bind("<n>", lambda e: self.toggle_nocal())
-        self.bind("<N>", lambda e: self.toggle_nocal())
+        for key, _, _, letter in EXTRAS:
+            self.bind(f"<{letter}>", lambda e, key=key: self.toggle_extra(key))
+            self.bind(f"<{letter.upper()}>", lambda e, key=key: self.toggle_extra(key))
         self.after(250, self.tick)
 
     # ------------------------------------------------------------ layout
@@ -209,6 +224,9 @@ class FocusApp(tk.Tk):
         col = DIM if self.clf.source == "model" else ORANGE if not own else FG
         tk.Label(left, text=info, bg=BG, fg=col, font=(FONT, 10), anchor="w", justify="left",
                  wraplength=700).pack(anchor="w", pady=(2, 0))
+        self.extra_info = tk.Label(left, text="", bg=BG, fg=DIM, font=(FONT, 9), anchor="w", justify="left",
+                                   wraplength=700)             # what SingLEM and BrainFlow are worth, once loaded
+        self.extra_info.pack(anchor="w")
 
         self.status = tk.Label(bar, text="connecting...", bg=CARD, fg=DIM, font=(FONT, 10, "bold"), padx=14, pady=6)
         self.status.pack(side="right", anchor="n", pady=(4, 0))
@@ -232,21 +250,25 @@ class FocusApp(tk.Tk):
                                 font=(FONT, 11), anchor="w")
         self.sub_lbl.pack(anchor="w")
 
-        # the no-calibration estimate, one line under the main reading
-        cmp_row = tk.Frame(left, bg=BG)
-        cmp_row.pack(anchor="w", pady=(6, 0))
-        self.nocal_swatch = tk.Frame(cmp_row, bg=NOCAL, width=18, height=3, cursor="hand2")
-        self.nocal_swatch.pack(side="left", padx=(2, 8))
-        name = tk.Label(cmp_row, text="NO CALIBRATION", bg=BG, fg=DIM, font=(FONT, 9, "bold"), cursor="hand2")
-        name.pack(side="left")
-        for w in (self.nocal_swatch, name):              # click the legend (or press N) to hide / show its line
-            w.bind("<Button-1>", lambda e: self.toggle_nocal())
-        self.nocal_pct = tk.Label(cmp_row, text="--%", bg=BG, fg=DIM, font=(FONT, 14, "bold"))
-        self.nocal_pct.pack(side="left", padx=(10, 0))
-        self.nocal_lvl = tk.Label(cmp_row, text="warming up", bg=BG, fg=DIM, font=(FONT, 11, "bold"))
-        self.nocal_lvl.pack(side="left", padx=(8, 0))
-        self.agree_lbl = tk.Label(cmp_row, text="", bg=BG, fg=DIM, font=(FONT, 10))
-        self.agree_lbl.pack(side="left", padx=(14, 0))
+        # the other estimates, one line each under the main reading: no calibration, SingLEM, BrainFlow
+        self.rows = {}
+        for key, title, colour, letter in EXTRAS:
+            cmp_row = tk.Frame(left, bg=BG)
+            cmp_row.pack(anchor="w", pady=(6 if key == "nocal" else 2, 0))
+            swatch = tk.Frame(cmp_row, bg=colour, width=18, height=3, cursor="hand2")
+            swatch.pack(side="left", padx=(2, 8))
+            name = tk.Label(cmp_row, text=title, bg=BG, fg=DIM, font=(FONT, 9, "bold"), cursor="hand2", width=15,
+                            anchor="w")
+            name.pack(side="left")
+            for w in (swatch, name):                     # click the legend (or press its letter) to hide / show its line
+                w.bind("<Button-1>", lambda e, key=key: self.toggle_extra(key))
+            pct = tk.Label(cmp_row, text="--%", bg=BG, fg=DIM, font=(FONT, 14, "bold"), width=5, anchor="e")
+            pct.pack(side="left", padx=(10, 0))
+            lvl = tk.Label(cmp_row, text="warming up" if key == "nocal" else "", bg=BG, fg=DIM, font=(FONT, 11, "bold"))
+            lvl.pack(side="left", padx=(8, 0))
+            agree = tk.Label(cmp_row, text="", bg=BG, fg=DIM, font=(FONT, 10))
+            agree.pack(side="left", padx=(14, 0))
+            self.rows[key] = (swatch, pct, lvl, agree, colour)
 
         seg = tk.Frame(hero, bg=CARD, padx=3, pady=3)
         seg.pack(side="right", anchor="se", pady=(0, 6))
@@ -308,7 +330,8 @@ class FocusApp(tk.Tk):
         foot.pack(side="bottom", fill="x", padx=24, pady=(10, 12))
         self.foot = tk.Label(foot, text="", bg=BG, fg=DIM, font=(FONT, 9))
         self.foot.pack(side="left")
-        tk.Label(foot, text="1-4 time range    R raw line    N no-calibration line    Esc quit", bg=BG, fg=DIM, font=(FONT, 9)).pack(side="right")
+        tk.Label(foot, text="1-4 time range    R raw line    N / S / B  hide or show a comparison line    Esc quit",
+                 bg=BG, fg=DIM, font=(FONT, 9)).pack(side="right")
 
     # ------------------------------------------------------------ controls
     def set_range(self, i):
@@ -326,10 +349,18 @@ class FocusApp(tk.Tk):
         self.raw_btn.config(text=f"raw line: {'on' if self.show_raw else 'off'}", fg=FG if self.show_raw else DIM)
         self.draw_graph()
 
-    def toggle_nocal(self):
-        self.show_nocal = not self.show_nocal
-        self.nocal_swatch.config(bg=NOCAL if self.show_nocal else GRID)
+    def toggle_extra(self, key):
+        self.show[key] = not self.show[key]
+        swatch, *_, colour = self.rows[key]
+        swatch.config(bg=colour if self.show[key] else GRID)
         self.draw_graph()
+
+    def reading(self, key):
+        """This estimate's smoothed value, or None while it has nothing to show."""
+        est = self.extra[key]
+        if key in pretrained.KEYS and est.waiting:
+            return None
+        return est.p
 
     # ------------------------------------------------------------ loop
     def tick(self):
@@ -348,6 +379,11 @@ class FocusApp(tk.Tk):
             self.level_lbl.config(text="Not connected", fg=RED)
             self.sub_lbl.config(text="switch the band on and close the XNeuro app; reconnecting automatically", fg=DIM)
         self.connected = connected
+        if self.link.state != self.link_state:              # loading -> training -> ready: say what each is worth
+            self.link_state = self.link.state
+            self.extra_info.config(text="   ·   ".join(self.link.describe(k) for k in pretrained.KEYS)
+                                   if self.link.state == "ready" else "")
+            self.draw_extras()
         if SECONDS and now - self.t0 > SECONDS:
             self.close()
             return
@@ -357,12 +393,17 @@ class FocusApp(tk.Tk):
         self.clf.update(row)
         self.nocal.update(row)
         level, art = self.clf.level, bool(row["artifact"])
-        self.nocal_hist.append((row["t"], self.nocal.p, art))
-        if not art and self.nocal.level in LEVEL_NAMES:
-            self.sec_nocal[self.nocal.level] += 1
-            if level in LEVEL_NAMES:                     # both have something to say: same side of "focused"?
-                self.cmp_n += 1
-                self.cmp_same += self.clf.state == self.nocal.state
+        self.link.submit(self.stream, row["t"], art)
+        for key in pretrained.KEYS:
+            self.extra[key].poll()
+        for key, est in self.extra.items():
+            p = self.reading(key)
+            self.extra_hist[key].append((row["t"], p, art))
+            if not art and p is not None and est.level in LEVEL_NAMES:
+                self.sec_extra[key][est.level] += 1
+                if level in LEVEL_NAMES:                 # both have something to say: same side of "focused"?
+                    self.cmp[key][0] += 1
+                    self.cmp[key][1] += self.clf.state == est.state
         self.sec_total += 1
         if art:
             self.sec_art += 1
@@ -409,27 +450,30 @@ class FocusApp(tk.Tk):
             since = f"for {mmss(t - self.clf.level_since)}" if self.clf.level_since else ""
             tr, tcol = self.trend()
             self.sub_lbl.config(text="    ".join(s for s in (since, tr) if s), fg=tcol if tr else DIM)
-        self.draw_nocal()
+        self.draw_extras()
         self.draw_graph()
         self.draw_tiles()
         self.foot.config(text=f"log  data\\focus_log\\{self.user}\\{date.today().isoformat()}.csv")
 
-    def draw_nocal(self):
-        n = self.nocal
-        if n.warming:
-            self.nocal_pct.config(text="--%", fg=DIM)
-            self.nocal_lvl.config(text=f"warming up, {max(WARMUP_S - n.stats.seen, 0)} s of clean signal to go", fg=DIM)
-        elif n.p is None:
-            self.nocal_pct.config(text="--%", fg=DIM)
-            self.nocal_lvl.config(text="settling", fg=DIM)
-        else:
-            self.nocal_pct.config(text=f"{int(round(100 * n.p))}%", fg=LEVEL_COLORS[zone_of(n.p)])
-            if n.level in LEVEL_NAMES:
-                self.nocal_lvl.config(text=n.level.capitalize(), fg=LEVEL_COLORS[n.level])
+    def draw_extras(self):
+        for key, est in self.extra.items():
+            _, pct, lvl, agree, _ = self.rows[key]
+            p = self.reading(key)
+            if key == "nocal" and est.warming:
+                pct.config(text="--%", fg=DIM)
+                lvl.config(text=f"warming up, {max(WARMUP_S - est.stats.seen, 0)} s of clean signal to go", fg=DIM)
+            elif p is None:
+                pct.config(text="--%", fg=DIM)
+                lvl.config(text=(est.waiting if key in pretrained.KEYS else "settling"), fg=DIM)
             else:
-                self.nocal_lvl.config(text="too noisy" if n.noisy else "settling", fg=DIM)
-        if self.cmp_n >= 10:
-            self.agree_lbl.config(text=f"agrees {self.cmp_same / self.cmp_n * 100:.0f}% of {mmss(self.cmp_n)}")
+                pct.config(text=f"{int(round(100 * p))}%", fg=LEVEL_COLORS[zone_of(p)])
+                if est.level in LEVEL_NAMES:
+                    lvl.config(text=est.level.capitalize(), fg=LEVEL_COLORS[est.level])
+                else:
+                    lvl.config(text="too noisy" if est.noisy else "settling", fg=DIM)
+            n, same = self.cmp[key]
+            if n >= 10:
+                agree.config(text=f"agrees {same / n * 100:.0f}% of {mmss(n)}")
 
     def draw_tiles(self):
         counted = max(self.sec_total - self.sec_art, 1)
@@ -516,24 +560,26 @@ class FocusApp(tk.Tk):
             if len(seg) >= 4:
                 c.create_line(*seg, fill=blend(FG, 0.35), width=1)
 
-        # the no-calibration estimate: a thin line in one colour, no fill, broken by artifacts and gaps
-        if self.show_nocal:
+        # the other estimates: a thin line each in its own colour, no fill, broken by artifacts and gaps
+        for key, _, colour, _ in EXTRAS:
+            if not self.show[key]:
+                continue
             seg, prev_t, last2 = [], None, None
-            for t, p2, art in self.nocal_hist:
+            for t, p2, art in self.extra_hist[key]:
                 if t < t_now - span:
                     continue
                 if p2 is None or art or (prev_t is not None and t - prev_t > 2.5):
                     if len(seg) >= 4:
-                        c.create_line(*seg, fill=NOCAL, width=2)
+                        c.create_line(*seg, fill=colour, width=2)
                     seg, prev_t = [], None
                     continue
                 seg += [xs(t), ys(p2)]
                 prev_t, last2 = t, (t, p2)
             if len(seg) >= 4:
-                c.create_line(*seg, fill=NOCAL, width=2)
+                c.create_line(*seg, fill=colour, width=2)
             if last2:
                 x, y = xs(last2[0]), ys(last2[1])
-                c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=CARD, outline=NOCAL, width=2)
+                c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=CARD, outline=colour, width=2)
 
         # smoothed focus line, split into runs by zone; artifacts and gaps break the line
         runs, run, prev = [], [], None
@@ -594,15 +640,22 @@ class FocusApp(tk.Tk):
         self.log_w.writerow([f"{row['t']:.1f}", datetime.fromtimestamp(row["t"]).isoformat(timespec="seconds"),
                              f"{self.clf.p:.3f}" if self.clf.p is not None else "", self.clf.score, level, int(art),
                              int(row["attention"]), int(row["meditation"]), self.clf.source,
-                             f"{self.nocal.p:.3f}" if self.nocal.p is not None else "", self.nocal.level])
+                             *[v for key in self.extra for v in self.log_pair(key)]])
         if self.sec_total % 10 == 0:
             self.log_f.flush()
+
+    def log_pair(self, key):
+        """(estimate, level) of one of the other estimates for the log: empty while it has nothing to show."""
+        p = self.reading(key)
+        return [f"{p:.3f}" if p is not None else "", self.extra[key].level if p is not None else ""]
 
     def close(self):
         if self.closed:
             return
         self.closed = True
         self.stream.stop()
+        if self.link is not None:
+            self.link.close()
         if self.log_f:
             self.log_f.close()
         if self.clf is not None:                     # a session was started (not closed on the name screen)
@@ -610,11 +663,15 @@ class FocusApp(tk.Tk):
             parts = ", ".join(f"{n} {self.sec_level.get(n, 0) / counted * 100:.0f}%" for n in LEVEL_NAMES)
             print(f"{self.user} ({self.clf.source}): {mmss(self.sec_total)} logged: {parts}; "
                   f"longest deep focus {mmss(self.best_deep)}")
-            n2 = max(sum(self.sec_nocal.values()), 1)
-            parts = ", ".join(f"{n} {self.sec_nocal.get(n, 0) / n2 * 100:.0f}%" for n in LEVEL_NAMES)
-            same = (f"; same side as the {MAIN_NAMES[self.clf.source]} {self.cmp_same / self.cmp_n * 100:.0f}% of "
-                    f"{mmss(self.cmp_n)}") if self.cmp_n else ""
-            print(f"no calibration: {parts}{same}")
+            for key, title, _, _ in EXTRAS:
+                n2 = sum(self.sec_extra[key].values())
+                if not n2:
+                    continue
+                parts = ", ".join(f"{n} {self.sec_extra[key].get(n, 0) / n2 * 100:.0f}%" for n in LEVEL_NAMES)
+                n, agree = self.cmp[key]
+                same = (f"; same side as the {MAIN_NAMES[self.clf.source]} {agree / n * 100:.0f}% of "
+                        f"{mmss(n)}") if n else ""
+                print(f"{title.lower()}: {parts}{same}")
         try:
             self.destroy()
         except tk.TclError:
@@ -622,11 +679,12 @@ class FocusApp(tk.Tk):
 
 
 def widen_log(path):
-    """A log started before the no-calibration columns existed: give its header the new columns, so the rows
-    appended today line up (its old rows simply have them empty)."""
+    """A log started before the newest columns existed (no calibration, then SingLEM and BrainFlow): give its
+    header the new columns, so the rows appended today line up (its old rows simply have them empty)."""
     with open(path, newline="") as fh:
         lines = fh.read().splitlines()
-    if lines and "p_nocal" not in lines[0].split(","):
+    head = lines[0].split(",") if lines else []
+    if head and head != LOG_FIELDS and head == LOG_FIELDS[:len(head)]:
         lines[0] = ",".join(LOG_FIELDS)
         with open(path, "w", newline="") as fh:
             fh.write("\r\n".join(lines) + "\r\n")

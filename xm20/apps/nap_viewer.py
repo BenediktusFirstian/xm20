@@ -5,14 +5,16 @@ says about it. No ticks, no alarm, no start screen, and nothing is saved.
   python xm20.py nap_viewer
   python xm20.py nap_viewer --sim          # fake signal, no band needed
 
-It opens straight onto the graphs of the nap recorder's live view (xm20/apps/nap.py):
-  top     the frequencies so far: time runs left to right, 0 to 30 Hz bottom to top, brighter = more of that
-          frequency then
-  strip   what ezscore-f said, every 10 seconds: one colour for awake, one for REM, one for the other sleep
-          stages, grey for artifact
-  bottom  the newest 30 seconds of the signal itself, with drift and mains hum taken out
-and above them the scorer's reading in words (awake, N1, N2, N3, REM or artifact), how sure it is, and the
-chance it gives each stage. The mouse over the top picture reads out the time, the frequency and what the
+It opens straight onto the graphs of the nap recorder's live view (xm20/apps/nap.py), which are laid out like
+the figures ezscore makes of a night:
+  chances  the chance ezscore-f gives each stage, stacked: N1 at the bottom, then N2, N3, REM, awake and
+           artifact, each in its own colour. A new reading every 10 seconds.
+  stages   the stage it picked, on one row per stage, with a thin line joining the rows
+  picture  the frequencies so far: time runs left to right, 0 to 30 Hz bottom to top, blue for little of a
+           frequency, through yellow, to dark red for much of it
+  bottom   the newest 30 seconds of the signal itself, with drift and mains hum taken out
+and above them the scorer's newest reading in words (awake, N1, N2, N3, REM or artifact), how sure it is, and
+the chance it gives each stage. The mouse over the graphs reads out the time, the frequency and what the
 scorer said then.
 
 The scorer needs its own environment (python tools.py ezscore-setup), takes about a minute to load, and gives
@@ -52,7 +54,7 @@ class NapViewer(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("XM20 nap viewer" + (" (simulation)" if SIM else ""))
-        self.geometry("900x660")
+        self.geometry("900x700")
         self.configure(bg=BG)
         self.lock = threading.Lock()              # the Bluetooth thread adds samples while the window trims them
         self.raw_t, self.raw_v = array.array("d"), array.array("h")
@@ -67,7 +69,7 @@ class NapViewer(tk.Tk):
         self.status.pack(pady=(12, 6))
         self.view = SignalView(self)
         self.view.ticks_row, self.view.since = False, "shown (the newest 50 are kept)"
-        self.view.HELP = "Top: brighter = more of that frequency at that time.      Strip: what ezscore-f said then."
+        self.view.HELP = "Picture: red = much of that frequency then, blue = little.      Above it: the stages as ezscore-f read them."
         self.view.readout.config(text=self.view.HELP)
         self.view.set_live(True)
         self.view.pack()

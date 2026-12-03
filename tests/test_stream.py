@@ -258,7 +258,7 @@ class CommandLines(unittest.TestCase):
         self.assertEqual(set(cli.APPS), {"viewer", "collect", "collect1", "focus", "drone", "adapt", "flappy",
                                          "breathe", "nap", "nap_viewer"})
         self.assertEqual(set(cli.TOOLS), {"train", "report", "models", "relabel", "scan", "napscore",
-                                          "ezscore-setup"})
+                                          "ezscore-setup", "pretrained-setup", "pretrained-train"})
 
     def test_a_command_on_the_wrong_line_says_where_it_is(self):
         import contextlib
