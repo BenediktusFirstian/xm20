@@ -10,8 +10,15 @@ Two graphs and an info panel
   top     raw EEG, last 5 s (blue line = blink, red line = jaw clench)
   bottom  delta / theta / alpha / beta / gamma: each band's share of the signal, last 60 s. Delta is
           labelled "eyes" and gamma "muscle", because at the forehead that is mostly what they are
-  right   predicted state and why, signal quality, the main band ratios, the band's own attention and
-          meditation scores, blinks, clenches, device
+  right   predicted state and why, signal quality, the main band ratios, each band's share now, the band's
+          own attention and meditation scores, blinks, clenches, device
+
+How it is drawn
+  The EEG line moves about 30 times a second; the state, the band graph and the words are worked out 4 times a
+  second, as before. Only the moving lines are drawn each frame, over a kept picture of the axes; the axes
+  themselves are drawn again only when the window is resized, and the height scales hold still (class Scale)
+  and are drawn onto that kept picture when they do change. The words are the window's own labels. The window can be resized: the graphs take the
+  room, the panel keeps its width.
 
 Which band
   The viewer is also where a band is connected and chosen; the other apps then use the same one. The band that
@@ -36,13 +43,11 @@ import textwrap
 import time
 
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.gridspec import GridSpec
-from matplotlib.ticker import PercentFormatter
 
 from xm20.stream import XM20Stream, FS, KNOWN_WAIT_S, remembered_band
 from xm20.features import BANDS, SLOW_S, slow_spectrum, clean_mask, muscle
 from xm20.paths import RAW_DIR
+from xm20.ui import newest_time
 
 SIM = "--sim" in sys.argv
 LOG = "--log" in sys.argv
@@ -64,7 +69,12 @@ CLEAN_MIN = 2             # fewer blink-free 2 s spectra than this in the last 8
 EYES_CLOSED_ALPHA = 0.4   # alpha's share of theta + alpha + beta; about a quarter with no alpha rhythm at all
 RAW_S = 5                 # span of the EEG graph
 BANDS_S = 60              # span of the band graph
-STEP_S = 0.25             # refresh and analysis step
+STEP_S = 0.25             # analysis step: the state, the band graph and the words
+FRAME_MS = 33             # the EEG line is redrawn this often (about 30 times a second)
+SHOW_DELAY_S = 0.25       # the EEG line is shown this late, so a burst of samples slides in from the right edge
+SCALE_HOLD_S = 8.0        # a graph's height scale narrows only after the data stayed smaller for this long
+PANEL_W = 360             # width of the info panel, in layout pixels
+PAPER = "#f7f8fa"         # the window's background
 HISTORY_S = 180           # how far back "this session's normal" reaches
 WARMUP_S = 30
 SMOOTH_STEPS = 12         # the state reads the mean of the last ~3 s, not one noisy 2 s window
@@ -78,12 +88,6 @@ STATE_COLORS = {
     "settling in": GREY, "warming up": GREY,
 }
 SHOW_AT_ONCE = ("no skin contact", "poor contact", "movement / muscle", "settling in", "warming up")
-
-try:
-    plt.style.use("seaborn-v0_8-whitegrid")
-except OSError:
-    pass
-plt.rcParams.update({"font.size": 10, "axes.titlesize": 12, "axes.titleweight": "bold"})
 
 
 def connection_state(stream, sim):
@@ -315,142 +319,314 @@ class Logger:
         self.es_f.close()
 
 
+# ---------------------------------------------------------------- smooth drawing
+def nice_limits(lo, hi):
+    """(lo, hi) widened to round numbers: steps of 1, 2 or 5 times a power of ten, about four to the span."""
+    span = max(hi - lo, 1e-9)
+    step = 10.0 ** np.floor(np.log10(span / 4))
+    step *= next(k for k in (1, 2, 5, 10) if k * step >= span / 4)
+    return float(np.floor(lo / step) * step), float(np.ceil(hi / step) * step)
+
+
+class Scale:
+    """A graph's limits, held still. They widen at once when the data goes outside them, and narrow only after
+    the data has fitted in a smaller range for hold_s seconds, to the widest range it needed in that time. So a
+    blink passing through no longer makes the whole trace shrink and spring back."""
+
+    def __init__(self, hold_s=SCALE_HOLD_S):
+        self.hold_s = hold_s
+        self.lim = None
+        self.small, self.small_since = None, None
+
+    def update(self, lo, hi, now):
+        """Feed the limits the data wants now. True when the limits to draw have changed."""
+        if self.lim is None or lo < self.lim[0] or hi > self.lim[1]:
+            self.lim = (min(lo, self.lim[0]), max(hi, self.lim[1])) if self.lim else (lo, hi)
+            self.small, self.small_since = None, None
+            return True
+        if (lo, hi) == self.lim:
+            self.small, self.small_since = None, None
+            return False
+        self.small = (lo, hi) if self.small is None else (min(lo, self.small[0]), max(hi, self.small[1]))
+        self.small_since = self.small_since or now
+        if now - self.small_since >= self.hold_s and self.small != self.lim:
+            self.lim, self.small, self.small_since = self.small, None, None
+            return True
+        return False
+
+
 # ---------------------------------------------------------------- window
 def main():
+    import tkinter as tk
+
+    import matplotlib
+    import matplotlib.style
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    from matplotlib.figure import Figure
+    from matplotlib.gridspec import GridSpec
+    from matplotlib.ticker import PercentFormatter
+    from matplotlib.transforms import Bbox
+
+    from xm20.ui import FONT, fine_timer, sharp_windows, ui_scale
+
+    sharp_windows()
+    fine_timer()
+    try:
+        matplotlib.style.use("seaborn-v0_8-whitegrid")
+    except OSError:
+        pass
+    matplotlib.rcParams.update({"font.size": 10, "axes.titlesize": 12, "axes.titleweight": "bold"})
+
     stream = XM20Stream(sim=SIM).start()
     an = Analyzer(stream)
     logger = Logger(stream) if LOG else None
     t_end = time.time() + SECONDS if SECONDS else None
 
-    plt.ion()
-    fig = plt.figure(figsize=(14, 8), facecolor="#f7f8fa")
-    fig.canvas.manager.set_window_title("XM20 viewer" + (" (simulation)" if SIM else ""))
-    banner = fig.text(0.5, 0.955, "starting...", ha="center", va="center", fontsize=14, weight="bold", color="white",
-                      bbox=dict(boxstyle="round,pad=0.5", facecolor=GREY, edgecolor="none"))
-    gs = GridSpec(2, 2, figure=fig, width_ratios=[2.4, 1], hspace=0.32, wspace=0.08,
-                  top=0.89, bottom=0.07, left=0.06, right=0.98)
-    ax_raw = fig.add_subplot(gs[0, 0])
-    ax_bands = fig.add_subplot(gs[1, 0])
-    ax_txt = fig.add_subplot(gs[:, 1])
-    ax_txt.axis("off")
+    root = tk.Tk()
+    k = ui_scale(root)                                   # real pixels per layout pixel (1.25 at 125%)
+    px = lambda n: int(round(n * k))
+    title = "XM20 viewer" + (" (simulation)" if SIM else "")
+    root.title(title)
+    root.configure(bg=PAPER)
+    # as large as the old 1400 x 800 figure where the screen has the room, and never larger than the screen
+    w = min(px(1400), int(root.winfo_screenwidth() * 0.94))
+    h = min(px(830), int(root.winfo_screenheight() * 0.84))
+    root.geometry(f"{w}x{h}+{(root.winfo_screenwidth() - w) // 2}+{max(0, (root.winfo_screenheight() - h) // 3)}")
+    root.minsize(px(760), px(470))
 
-    (l_raw,) = ax_raw.plot([], [], lw=0.7, color="#2d3436")
+    # the words are the window's own labels: sharp at any size, and they cost nothing to change. (Drawn by the
+    # graph library, the panel alone took a tenth of a second to redraw.)
+    banner = tk.Label(root, text="starting...", bg=GREY, fg="white", font=(FONT, 13, "bold"), pady=px(7))
+    banner.pack(fill="x", padx=px(14), pady=(px(10), px(4)))
+    panel = tk.Frame(root, bg=PAPER, width=px(PANEL_W))
+    panel.pack(side="right", fill="y", padx=(0, px(12)), pady=(0, px(8)))
+    panel.pack_propagate(False)                          # a longer line of text must not push the graphs about
+    tk.Label(panel, text="Predicted state:", bg=PAPER, fg=GREY, font=(FONT, 11), anchor="w").pack(fill="x", pady=(px(8), 0))
+    state_lbl = tk.Label(panel, text="", bg=PAPER, fg=GREY, font=(FONT, 22, "bold"), anchor="w")
+    state_lbl.pack(fill="x")
+    why_lbl = tk.Label(panel, text="", bg=PAPER, fg=GREY, font=(FONT, 10), anchor="w", justify="left",
+                       wraplength=px(PANEL_W - 10))
+    why_lbl.pack(fill="x", pady=(0, px(8)))
+    info_lbl = tk.Label(panel, text="", bg=PAPER, fg="#2d3436", font=("Consolas", 10), anchor="nw", justify="left")
+    info_lbl.pack(fill="x")
+    tk.Label(panel, text="One forehead channel. Delta here is mostly eye movement and blinks, not sleep; gamma is "
+                         "mostly muscle. The state uses theta, alpha and beta only, compared with this session. "
+                         "Try closing your eyes for 10 s: alpha rises.",
+             bg=PAPER, fg=GREY, font=(FONT, 8), anchor="w", justify="left", wraplength=px(PANEL_W - 10)
+             ).pack(side="bottom", fill="x")
+
+    fig = Figure(dpi=100 * k, facecolor=PAPER)
+    gs = GridSpec(2, 1, figure=fig, hspace=0.36, top=0.94, bottom=0.09, left=0.085, right=0.985)
+    ax_raw, ax_bands = fig.add_subplot(gs[0]), fig.add_subplot(gs[1])
+    canvas = FigureCanvasTkAgg(fig, master=root)
+    canvas.get_tk_widget().config(bg=PAPER, highlightthickness=0)
+    canvas.get_tk_widget().pack(side="left", fill="both", expand=True, padx=(px(6), 0), pady=(0, px(6)))
+
+    # everything that moves is "animated": the library leaves it out of its own (slow) drawing, and each frame
+    # puts just these lines back over a kept picture of the rest
+    (l_raw,) = ax_raw.plot([], [], lw=0.8, color="#2d3436", animated=True)
     ax_raw.set_title(f"EEG, last {RAW_S} s   (blue = blink, red = jaw clench)", loc="left")
     ax_raw.set_xlim(-RAW_S, 0)
     ax_raw.set_ylabel("raw (device units)")
-    nodata = ax_raw.text(0.5, 0.5, "", ha="center", va="center", fontsize=13, color=GREY, transform=ax_raw.transAxes)
-    marker_lines = []
+    nodata = ax_raw.text(0.5, 0.5, "", ha="center", va="center", fontsize=13, color=GREY, transform=ax_raw.transAxes,
+                         animated=True)
+    marker_lines = []                                    # a pool: one line per blink or clench in view
 
-    band_lines = [ax_bands.plot([], [], color=c, lw=1.8, label=BAND_LABELS.get(name, name))[0]
+    band_lines = [ax_bands.plot([], [], color=c, lw=1.8, label=BAND_LABELS.get(name, name), animated=True)[0]
                   for (name, _, _), c in zip(BAND_DEFS, BAND_COLORS)]
     ax_bands.set_title(f"Frequency bands, last {BANDS_S} s", loc="left")
     ax_bands.set_xlim(-BANDS_S, 0)
+    ax_bands.set_ylim(0, 0.4)
     ax_bands.set_xlabel("seconds ago")
     ax_bands.set_ylabel("share of the signal")
     ax_bands.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
-    legend = ax_bands.legend(loc="lower right", bbox_to_anchor=(1.0, 1.0), fontsize=9.5, ncol=5, frameon=False,
-                             handlelength=1.4, columnspacing=1.2)
+    ax_bands.legend(loc="lower right", bbox_to_anchor=(1.0, 1.0), fontsize=9, ncol=5, frameon=False,
+                    handlelength=1.4, columnspacing=1.2)
 
-    kw = dict(transform=ax_txt.transAxes, ha="left", va="top")
-    ax_txt.text(0.02, 1.0, "Predicted state:", fontsize=12, color=GREY, **kw)
-    state_txt = ax_txt.text(0.02, 0.955, "", fontsize=24, weight="bold", **kw)
-    why_txt = ax_txt.text(0.02, 0.875, "", fontsize=10, color=GREY, **kw)
-    info_txt = ax_txt.text(0.02, 0.72, "", fontsize=10.5, family="monospace", **kw)
-    ax_txt.text(0.02, 0.0, "One forehead channel. Delta here is mostly eye movement\n"
-                           "and blinks, not sleep; gamma is mostly muscle. The state\n"
-                           "uses theta, alpha and beta only, compared with this\n"
-                           "session. Try closing your eyes for 10 s: alpha rises.",
-                fontsize=8.5, color=GREY, transform=ax_txt.transAxes, ha="left", va="bottom")
+    # Three layers a graph: base (title, frame, time axis), then the height scale with its grid lines, then the
+    # moving lines. The library draws the base (slow: a quarter of a second, mostly its text); the scale is drawn
+    # onto a copy of it when it changes; a frame puts the lines over that copy.
+    ax_raw.yaxis.set_animated(True)
+    ax_bands.yaxis.set_animated(True)
+    base = {"raw": None, "bands": None}
+    kept = {"raw": None, "bands": None}
+    stale = set()                                        # graphs whose height scale changed since it was drawn
+    raw_scale, band_scale = Scale(), Scale()
+    shown = {"banner": None, "state": None, "why": None, "info": None, "live": False, "m": None}
+    timing = {"next_step": 0.0, "closing": False}
+
+    def put(label, key, **config):
+        """Change a label only when it really changes."""
+        if shown[key] != config:
+            shown[key] = config
+            label.config(**config)
+
+    def area(ax):
+        """The graph and the strip left of it that holds its height scale, in the figure's pixels."""
+        b, pad = ax.bbox, 14 * k
+        return Bbox.from_extents(0, b.y0 - pad, b.x1 + 2, b.y1 + pad)
+
+    def draw_scale(ax, key):
+        canvas.restore_region(base[key])
+        ax.draw_artist(ax.yaxis)
+        kept[key] = canvas.copy_from_bbox(area(ax))
+        stale.discard(key)
+
+    def paint(ax, artists, key):
+        if base[key] is None:
+            return
+        if key in stale:
+            draw_scale(ax, key)
+        canvas.restore_region(kept[key])
+        for a in artists:
+            if a.get_visible():
+                ax.draw_artist(a)
+        canvas.blit(area(ax))
+
+    def paint_raw():
+        paint(ax_raw, [l_raw, *marker_lines, nodata], "raw")
+
+    def paint_bands():
+        paint(ax_bands, band_lines, "bands")
+
+    def on_draw(_event):                                 # the library drew the base (at the start, after a resize)
+        for ax, key, artists in ((ax_raw, "raw", [l_raw, *marker_lines, nodata]), (ax_bands, "bands", band_lines)):
+            base[key] = canvas.copy_from_bbox(area(ax))
+            draw_scale(ax, key)
+            for a in artists:
+                if a.get_visible():
+                    ax.draw_artist(a)
+
+    def on_resize(_event):
+        base["raw"] = base["bands"] = None               # the kept pictures have the old size: wait for the redraw
+
+    canvas.mpl_connect("draw_event", on_draw)
+    canvas.mpl_connect("resize_event", on_resize)
+
+    def analyse(now):
+        """Four times a second: the connection, the predicted state, the band graph and the words."""
+        label, colour, connected = connection_state(stream, SIM)
+        short, _, rest = label.partition("  ")
+        put(banner, "banner", text=label, bg=colour)
+        root.title(f"{title}  [{short}]")
+        m = an.step() if connected else None
+        shown["live"], shown["m"] = bool(m), m
+        nodata.set_text("no data yet" if not m and not stream.raw else "")
+        if not m:
+            if not connected:
+                put(state_lbl, "state", text=short, fg=RED if "LOST" in short or "ERROR" in short else colour)
+                put(why_lbl, "why", text=rest.strip())
+                put(info_lbl, "info", text="\n".join(band_search_lines(stream)))
+                l_raw.set_color("#b2bec3")
+            return
+        l_raw.set_color("#2d3436")
+        hist = [h for h in an.hist if h["t"] >= now - BANDS_S]
+        ago = np.array([h["t"] - now for h in hist])
+        top = 0.2
+        for i, (name, _, _) in enumerate(BAND_DEFS):
+            vals = rolling([h[name] for h in hist])
+            band_lines[i].set_data(ago[len(ago) - len(vals):], vals)
+            top = max(top, float(vals.max()) if len(vals) else 0)
+        if band_scale.update(0.0, min(1.0, float(np.ceil(top * 1.15 * 10) / 10)), now):
+            ax_bands.set_ylim(*band_scale.lim)
+            stale.add("bands")
+
+        st = an.state
+        put(state_lbl, "state", text=st.upper(), fg=STATE_COLORS.get(st, GREY))
+        put(why_lbl, "why", text=an.why)
+        sig_word = {"good": f"good (hum {m['hum']:.0f})",
+                    "weak": f"weak, usable (hum {m['hum']:.0f})"}.get(m["contact"], "OFF SKIN")
+        elapsed = int(now - an.t0)
+        di = stream.device_info
+        put(info_lbl, "info", text="\n".join([
+            f"Signal       {sig_word}",
+            f"Strongest    {m['strongest']}   of theta/alpha/beta",
+            f"Alpha/beta   {m['relax']:5.2f}   calm when high",
+            f"Engagement   {m['engage']:5.2f}   beta/(alpha+theta)",
+            "",
+            "Share of the signal now",
+            *[f"  {BAND_LABELS.get(name, name):15}{m[name] * 100:4.0f}%" for name, _, _ in BAND_DEFS],
+            "",
+            "Band's own scores",
+            f"Signal flag  {m['signal']:>5}   0 good, 200 off skin",    # its scores stay 0 until this is 0
+            f"Attention    {stream.latest.get('attention', 0):>5}",
+            f"Meditation   {stream.latest.get('meditation', 0):>5}",
+            "",
+            f"Blinks       {stream.blink_count:>5}   {stream.blink_rate():.0f}/min",
+            f"Clenches     {stream.clench_count:>5}",
+            "",
+            f"Running      {elapsed // 60:02d}:{elapsed % 60:02d}",
+            f"Device       {di.get('manufacturer', '?')} {di.get('model', '')}",
+            f"Firmware     {di.get('firmware', '?')}",
+            f"Logging      {'on: data/raw/' if LOG else 'off'}",
+        ] + ([] if SIM else [
+            "",
+            f"Band         {di.get('address', '?')}" + ("   via the hub" if stream.via_hub else ""),
+            "             " + ("new: saved for next time" if stream.band_new else "the saved band"),
+            "N = switch to another band",
+        ])))
+
+    def trace(now):
+        """Every frame: the EEG line, moved on by the clock, and the blink and clench marks."""
+        if not shown["live"]:
+            return
+        raw = list(stream.raw)[-(FS * (RAW_S + 1)):]
+        if len(raw) < 2:
+            return
+        ys = np.array([v for _, v in raw], dtype=float)
+        # each sample at its own time on the band's even clock, shown SHOW_DELAY_S late: the newest burst is
+        # still off the right edge when it arrives, and slides in instead of popping up
+        edge = now - SHOW_DELAY_S
+        xs = (newest_time([t for t, _ in raw]) - edge) - np.arange(len(ys))[::-1] / FS
+        l_raw.set_data(xs, ys)
+        seen = ys[(xs >= -RAW_S) & (xs <= 0)]
+        if len(seen) and raw_scale.update(*nice_limits(float(seen.min()) - 20, float(seen.max()) + 20), now):
+            ax_raw.set_ylim(*raw_scale.lim)
+            stale.add("raw")
+        marks = [(mt - edge, kind) for mt, kind in an.markers if -RAW_S <= mt - edge <= 0]
+        while len(marker_lines) < len(marks):
+            marker_lines.append(ax_raw.axvline(0, alpha=0.6, lw=1.5, animated=True))
+        for line, mark in zip(marker_lines, marks + [None] * len(marker_lines)):
+            line.set_visible(mark is not None)
+            if mark:
+                line.set_xdata([mark[0], mark[0]])
+                line.set_color(BLUE if mark[1] == "blink" else RED)
+
+    def close():
+        if not timing["closing"]:
+            timing["closing"] = True
+            root.withdraw()                              # the window goes at once; the band is let go after it
+            root.after(0, root.quit)
+
+    def frame():
+        if timing["closing"]:
+            return
+        started = time.perf_counter()
+        now = time.time()
+        if t_end is not None and now >= t_end:
+            close()
+            return
+        stepped = now >= timing["next_step"]
+        if stepped:
+            timing["next_step"] = now + STEP_S
+            analyse(now)
+        trace(now)
+        paint_raw()                                      # (nothing while a resize waits for its complete drawing)
+        if stepped or "bands" in stale:
+            paint_bands()
+        root.after(max(1, FRAME_MS - int((time.perf_counter() - started) * 1000)), frame)
 
     def on_key(event):
-        if (event.key or "").lower() == "n" and not SIM:   # another band: forget the saved one, take the next nearest
+        if (event.keysym or "").lower() == "n" and not SIM:   # another band: forget the saved one, take the next nearest
             stream.switch_band()
             an.restart()
 
-    fig.canvas.mpl_connect("key_press_event", on_key)
-
+    root.bind("<Key>", on_key)
+    root.protocol("WM_DELETE_WINDOW", close)
+    canvas.draw_idle()
+    root.after(50, frame)
     try:
-        while plt.fignum_exists(fig.number) and (t_end is None or time.time() < t_end):
-            label, colour, connected = connection_state(stream, SIM)
-            banner.set_text(label)
-            banner.get_bbox_patch().set_facecolor(colour)
-            fig.canvas.manager.set_window_title(f"XM20 viewer  [{label.split('  ')[0]}]")
-            m = an.step() if connected else None
-            if not m:
-                nodata.set_text("no data yet" if not stream.raw else "")
-                if not connected:
-                    short = label.split("  ")[0]
-                    state_txt.set_text(short)
-                    state_txt.set_color(RED if "LOST" in short or "ERROR" in short else colour)
-                    why_txt.set_text(textwrap.fill(label.split("  ", 1)[-1], 48))
-                    info_txt.set_text("\n".join(band_search_lines(stream)))
-                    l_raw.set_color("#b2bec3")
-            else:
-                l_raw.set_color("#2d3436")
-                nodata.set_text("")
-                now = time.time()
-
-                raw = list(stream.raw)[-FS * RAW_S:]
-                ys = [v for _, v in raw]
-                # Bluetooth delivers samples in bursts that share one arrival time, so plotting against
-                # arrival time stacks each burst into a vertical bar. Space them 1/FS apart instead,
-                # ending at the newest sample's arrival time so the blink/clench markers still line up.
-                ts = (raw[-1][0] - now) - np.arange(len(ys))[::-1] / FS
-                l_raw.set_data(ts, ys)
-                ax_raw.set_ylim(min(ys) - 20, max(ys) + 20)
-                for ml in marker_lines:
-                    ml.remove()
-                marker_lines.clear()
-                for mt, kind in an.markers:
-                    if mt >= now - RAW_S:
-                        marker_lines.append(ax_raw.axvline(mt - now, color=BLUE if kind == "blink" else RED,
-                                                           alpha=0.6, lw=1.5))
-
-                hist = [h for h in an.hist if h["t"] >= now - BANDS_S]
-                ago = np.array([h["t"] - now for h in hist])
-                top = 0.2
-                for i, (name, _, _) in enumerate(BAND_DEFS):
-                    vals = rolling([h[name] for h in hist])
-                    band_lines[i].set_data(ago[len(ago) - len(vals):], vals)
-                    top = max(top, float(vals.max()) if len(vals) else 0)
-                    legend.get_texts()[i].set_text(f"{BAND_LABELS.get(name, name)} {m[name] * 100:.0f}%")
-                ax_bands.set_ylim(0, min(1.0, top * 1.25))
-
-                st = an.state
-                state_txt.set_text(st.upper())
-                state_txt.set_color(STATE_COLORS.get(st, GREY))
-                why_txt.set_text(textwrap.fill(an.why, 48))
-                sig_word = {"good": f"good (hum {m['hum']:.0f})",
-                            "weak": f"weak, usable (hum {m['hum']:.0f})"}.get(m["contact"], "OFF SKIN")
-                elapsed = int(now - an.t0)
-                di = stream.device_info
-                info_txt.set_text("\n".join([
-                    f"Signal       {sig_word}",
-                    f"Strongest    {m['strongest']}   of theta/alpha/beta",
-                    f"Alpha/beta   {m['relax']:5.2f}   calm when high",
-                    f"Engagement   {m['engage']:5.2f}   beta/(alpha+theta)",
-                    "",
-                    "Band's own scores",
-                    f"Signal flag  {m['signal']:>5}   0 = good, 200 = off skin",    # its scores stay 0 until this is 0
-                    f"Attention    {stream.latest.get('attention', 0):>5}",
-                    f"Meditation   {stream.latest.get('meditation', 0):>5}",
-                    "",
-                    f"Blinks       {stream.blink_count:>5}   {stream.blink_rate():.0f}/min",
-                    f"Clenches     {stream.clench_count:>5}",
-                    "",
-                    f"Running      {elapsed // 60:02d}:{elapsed % 60:02d}",
-                    f"Device       {di.get('manufacturer', '?')} {di.get('model', '')}",
-                    f"Firmware     {di.get('firmware', '?')}",
-                    f"Logging      {'on: data/raw/' if LOG else 'off'}",
-                ] + ([] if SIM else [
-                    "",
-                    f"Band         {di.get('address', '?')}",
-                    "             " + ("new: saved for next time" if stream.band_new else "the saved band"),
-                    "N = switch to another band",
-                ])))
-            fig.canvas.draw_idle()
-            fig.canvas.flush_events()
-            plt.pause(STEP_S)
+        root.mainloop()
     except KeyboardInterrupt:
         pass
     finally:
@@ -458,6 +634,10 @@ def main():
         if logger:
             logger.close()
         an.close()
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
         total = sum(an.state_time.values()) or 1
         print("\nTime per predicted state")
         for st, secs in an.state_time.most_common():

@@ -37,6 +37,7 @@ Log: data/focus_log/<user>/<date>.csv, one row per second, every estimate.
 """
 import collections
 import csv
+import math
 import os
 import sys
 import time
@@ -44,13 +45,17 @@ import tkinter as tk
 import tkinter.font as tkfont
 from datetime import datetime, date
 
+import numpy as np
+from PIL import Image, ImageDraw, ImageTk
+
 from xm20.stream import XM20Stream
 from xm20.profile import current_user, set_current, SHARED, is_shared
 from xm20.focus_model import FocusClassifier, extract_row, slug, LEVELS, known_users, user_summary, SOURCE_LABELS
 from xm20.rawfocus import RawFocus, WARMUP_S
 from xm20 import pretrained
 from xm20.paths import FOCUS_LOG_DIR as LOG_DIR
-from xm20.ui import BG, FG, DIM, PANEL, ORANGE, RED, GREEN, BLUE, PURPLE, FONT, LEVEL_COLORS, connection_status, mmss
+from xm20.ui import (BG, FG, DIM, PANEL, ORANGE, RED, GREEN, BLUE, PURPLE, FONT, LEVEL_COLORS, connection_status, mmss,
+                     fit_window, sharp_windows)
 
 LEVEL_NAMES = [name for name, _ in LEVELS]
 ZONES = [(0.00, 0.30, "much distracted"), (0.30, 0.55, "distracted"), (0.55, 0.80, "focused"), (0.80, 1.00, "deep focus")]
@@ -67,6 +72,7 @@ EXTRAS = [("nocal", "NO CALIBRATION", NOCAL, "n"), ("singlem", "SINGLEM", PURPLE
 CARD = PANEL                 # card / chart background
 RAISED = "#485460"           # active segmented-control button
 GRID = "#3d4652"             # chart grid lines
+SS = 2                       # the graph is drawn this many times its size and reduced: soft-edged lines
 
 
 def arg(flag, default=None):
@@ -87,6 +93,26 @@ def blend(hex_colour, factor, base=CARD):
     return "#%02x%02x%02x" % tuple(int(bc + (ac - bc) * factor) for ac, bc in zip(a, b))
 
 
+def thin(line, min_dx):
+    """A line whose points lie closer together than min_dx pixels, with each bunch replaced by its middle: an
+    hour of seconds on a graph 1100 pixels wide is three points a pixel, which costs time and shows nothing.
+    The two end points stay where they are, so pieces of a line still join up."""
+    if len(line) < 3 or (line[-1][0] - line[0][0]) / (len(line) - 1) >= min_dx:
+        return line
+    out, sx, sy, n, x0 = [], 0.0, 0.0, 0, line[0][0]
+    for x, y in line:
+        if n and x - x0 >= min_dx:
+            out.append((sx / n, sy / n))
+            sx = sy = 0.0
+            n, x0 = 0, x
+        sx, sy, n = sx + x, sy + y, n + 1
+    out.append((sx / n, sy / n))
+    if len(out) < 2:
+        return [line[0], line[-1]]
+    out[0], out[-1] = line[0], line[-1]
+    return out
+
+
 def zone_of(p):
     for a, b, name in reversed(ZONES):
         if p >= a:
@@ -96,10 +122,10 @@ def zone_of(p):
 
 class FocusApp(tk.Tk):
     def __init__(self):
+        sharp_windows()
         super().__init__()
         self.title("XM20 focus" + (" (simulation)" if SIM else ""))
-        self.geometry("1120x840")
-        self.minsize(880, 700)
+        self.k = fit_window(self, 1120, 840, 880, 700)       # the screen's scaling: 1.25 at 125%
         self.configure(bg=BG)
         self.stream = XM20Stream(sim=SIM).start()      # connects while the name is typed
         self.user = None
@@ -223,9 +249,9 @@ class FocusApp(tk.Tk):
         info, own = self.clf.describe()
         col = DIM if self.clf.source == "model" else ORANGE if not own else FG
         tk.Label(left, text=info, bg=BG, fg=col, font=(FONT, 10), anchor="w", justify="left",
-                 wraplength=700).pack(anchor="w", pady=(2, 0))
+                 wraplength=int(700 * self.k)).pack(anchor="w", pady=(2, 0))
         self.extra_info = tk.Label(left, text="", bg=BG, fg=DIM, font=(FONT, 9), anchor="w", justify="left",
-                                   wraplength=700)             # what SingLEM and BrainFlow are worth, once loaded
+                                   wraplength=int(700 * self.k))   # what SingLEM and BrainFlow are worth, once loaded
         self.extra_info.pack(anchor="w")
 
         self.status = tk.Label(bar, text="connecting...", bg=CARD, fg=DIM, font=(FONT, 10, "bold"), padx=14, pady=6)
@@ -255,7 +281,7 @@ class FocusApp(tk.Tk):
         for key, title, colour, letter in EXTRAS:
             cmp_row = tk.Frame(left, bg=BG)
             cmp_row.pack(anchor="w", pady=(6 if key == "nocal" else 2, 0))
-            swatch = tk.Frame(cmp_row, bg=colour, width=18, height=3, cursor="hand2")
+            swatch = tk.Frame(cmp_row, bg=colour, width=int(18 * self.k), height=max(3, int(3 * self.k)), cursor="hand2")
             swatch.pack(side="left", padx=(2, 8))
             name = tk.Label(cmp_row, text=title, bg=BG, fg=DIM, font=(FONT, 9, "bold"), cursor="hand2", width=15,
                             anchor="w")
@@ -286,10 +312,11 @@ class FocusApp(tk.Tk):
         self.paint_range_btns()
 
     def build_graph(self):
-        self.graph = tk.Canvas(self, bg=CARD, highlightthickness=0, height=330)
+        self.graph = tk.Canvas(self, bg=CARD, highlightthickness=0, height=int(330 * self.k))
         self.graph.pack(fill="both", expand=True, padx=24)
         self.label_font = tkfont.Font(family=FONT, size=10, weight="bold")
-        self.graph.bind("<Configure>", lambda e: self.draw_graph())
+        self.graph_photo = self.graph_job = None             # the graph's picture; a redraw waiting after a resize
+        self.graph.bind("<Configure>", self.graph_resized)
 
     def build_tiles(self):
         wrap = tk.Frame(self, bg=BG)
@@ -308,7 +335,7 @@ class FocusApp(tk.Tk):
             tm.pack(side="left")
             pc = tk.Label(line, text="0%", bg=CARD, fg=LEVEL_COLORS[name], font=(FONT, 12, "bold"))
             pc.pack(side="right", anchor="s", pady=(0, 3))
-            bar = tk.Canvas(body, bg=GRID, height=4, highlightthickness=0)
+            bar = tk.Canvas(body, bg=GRID, height=max(4, int(4 * self.k)), highlightthickness=0)
             bar.pack(fill="x", pady=(6, 0))
             self.tiles[name] = (tm, pc, bar)
 
@@ -485,7 +512,7 @@ class FocusApp(tk.Tk):
             bar.delete("all")
             w = bar.winfo_width()
             if frac > 0:
-                bar.create_rectangle(0, 0, max(2, int(w * frac)), 4, fill=LEVEL_COLORS[name], outline="")
+                bar.create_rectangle(0, 0, max(2, int(w * frac)), bar.winfo_height(), fill=LEVEL_COLORS[name], outline="")
         self.summary["Session"].config(text=mmss(self.sec_total))
         self.summary["Longest deep focus"].config(text=mmss(self.best_deep))
         self.summary["Current deep streak"].config(text=mmss(self.deep_streak),
@@ -493,14 +520,71 @@ class FocusApp(tk.Tk):
         art = self.sec_art / max(self.sec_total, 1) * 100
         self.summary["Movement / artifacts"].config(text=f"{art:.0f}%", fg=ORANGE if art > 25 else FG)
 
+    def graph_resized(self, _event=None):
+        """The window is being dragged to a new size: draw the graph again, once for each burst of size changes."""
+        if self.graph_job is None:
+            self.graph_job = self.after(15, self.draw_graph)
+
     def draw_graph(self):
+        """The graph is a picture, drawn at SS times its size and reduced: that is what gives its lines soft
+        edges (a line drawn by Tk itself has stepped ones). The words are put over it by Tk, so they stay sharp.
+        All positions below are in the window's own pixels; the layout's are multiplied by the screen's scaling."""
+        if self.graph_job is not None:
+            self.after_cancel(self.graph_job)
+            self.graph_job = None
         c = self.graph
-        c.delete("all")
         W, H = c.winfo_width(), c.winfo_height()
         if W < 50 or H < 50:
             return
+        k, s = self.k, SS
+        img = Image.new("RGB", (W * s, H * s), CARD)
+        d = ImageDraw.Draw(img)
+        words = []                                              # (x, y, text, colour, font, anchor): put on last
+
+        def box(x0, y0, x1, y1, fill):
+            d.rectangle((x0 * s, y0 * s, x1 * s, y1 * s), fill=fill)
+
+        def hline(x0, x1, y, fill, dash=None):                  # one pixel thick and on a whole pixel: crisp
+            y = round(y)
+            if dash is None:
+                return box(x0, y, x1, y + 1 - 1 / s, fill)
+            on, off = dash[0] * k, dash[1] * k
+            x = x0
+            while x < x1:
+                box(x, y, min(x + on, x1), y + 1 - 1 / s, fill)
+                x += on + off
+
+        def vline(x, y0, y1, fill):
+            x = round(x)
+            box(x, y0, x + 1 - 1 / s, y1, fill)
+
+        def curve(pts, fill, width):
+            """A line through pts with round joints and round ends."""
+            pts = thin(pts, 1.5 * k)
+            w = max(1, round(width * k * s))
+            d.line([(x * s, y * s) for x, y in pts], fill=fill, width=w, joint="curve")
+            if w > 2:
+                for x, y in (pts[0], pts[-1]):
+                    d.ellipse((x * s - w / 2, y * s - w / 2, x * s + w / 2, y * s + w / 2), fill=fill)
+
+        def ring(x, y, r, colour, width):
+            r = r * k * s
+            d.ellipse((x * s - r, y * s - r, x * s + r, y * s + r), fill=CARD, outline=colour,
+                      width=max(1, round(width * k * s)))
+
+        def tint(line, colour, strength=64):
+            """Shade the graph from a line down to the time axis."""
+            x0, x1 = math.ceil(line[0][0] * s), math.floor(line[-1][0] * s)
+            if x1 < x0:
+                return
+            top = np.interp(np.arange(x0, x1 + 1), [x * s for x, _ in line], [y * s for _, y in line])
+            first = max(int(T * s), int(top.min()))               # nothing to shade above the line's highest point
+            rows = np.arange(first, int(B * s) + 1)
+            under = (rows[:, None] >= top[None, :]).astype(np.uint8) * strength
+            img.paste(colour, (x0, first), Image.fromarray(under))
+
         label_w = max(self.label_font.measure(name.capitalize()) for _, _, name in ZONES)
-        L, R, T, B = 52, W - label_w - 32, 18, H - 42          # plot area
+        L, R, T, B = 52 * k, W - label_w - 32 * k, 18 * k, H - 42 * k          # plot area
         span = RANGES[self.range_i][0]
 
         def ys(p):
@@ -510,34 +594,53 @@ class FocusApp(tk.Tk):
         cur_zone = zone_of(self.clf.p) if self.clf.p is not None else None
         for a, b, name in ZONES:
             col = LEVEL_COLORS[name]
-            c.create_rectangle(L, ys(b), R, ys(a), fill=blend(col, 0.07), outline="")
+            box(L, ys(b), R, ys(a), blend(col, 0.07))
             on = name == cur_zone
-            c.create_text(R + 14, (ys(a) + ys(b)) / 2, text=name.capitalize(), anchor="w",
-                          fill=col if on else blend(col, 0.55), font=(FONT, 10, "bold" if on else "normal"))
-        for v in (0.0, 0.30, 0.55, 0.80, 1.0):
+            words.append((R + 14 * k, (ys(a) + ys(b)) / 2, name.capitalize(), col if on else blend(col, 0.55),
+                          (FONT, 10, "bold" if on else "normal"), "w"))
+        for v in [0.0] + [b for _, b, _ in ZONES]:
             y = ys(v)
             if 0 < v < 1:
-                c.create_line(L, y, R, y, fill=GRID, dash=(3, 4))
-            c.create_text(L - 10, y, text=f"{int(v * 100)}%", anchor="e", fill=DIM, font=(FONT, 9))
+                hline(L, R, y, GRID, dash=(3, 4))
+            words.append((L - 10 * k, y, f"{int(round(v * 100))}%", DIM, (FONT, 9), "e"))
 
         # time axis
         step = {120: 30, 300: 60, 900: 180, 3600: 600}[span]
-        for s in range(0, span + 1, step):
-            x = R - s / span * (R - L)
-            if 0 < s < span:
-                c.create_line(x, T, x, B, fill=GRID)
-            label = "now" if s == 0 else (f"-{s}s" if s < 60 else f"-{s // 60} min")
-            c.create_text(x, B + 26, text=label, fill=DIM, font=(FONT, 9))
-        c.create_line(L, B, R, B, fill=GRID)
+        for sec in range(0, span + 1, step):
+            x = R - sec / span * (R - L)
+            if 0 < sec < span:
+                vline(x, T, B, GRID)
+            label = "now" if sec == 0 else (f"-{sec}s" if sec < 60 else f"-{sec // 60} min")
+            words.append((x, B + 26 * k, label, DIM, (FONT, 9), "center"))
+        hline(L, R, B, GRID)
 
         pts = [h for h in self.hist if h[0] >= (self.hist[-1][0] - span if self.hist else 0)]
-        if not pts:
-            c.create_text((L + R) / 2, (T + B) / 2, text="waiting for data...", fill=DIM, font=(FONT, 14))
-            return
+        if pts:
+            self.draw_lines(pts, span, (L, R, T, B), box, hline, curve, ring, tint, d, words)
+        else:
+            words.append(((L + R) / 2, (T + B) / 2, "waiting for data...", DIM, (FONT, 14), "center"))
+
+        img = img.reduce(s)
+        if self.graph_photo is None or self.graph_photo.width() != W or self.graph_photo.height() != H:
+            self.graph_photo = ImageTk.PhotoImage(img)
+        else:
+            self.graph_photo.paste(img)
+        c.delete("all")
+        c.create_image(0, 0, image=self.graph_photo, anchor="nw")
+        for x, y, text, colour, font, anchor in words:
+            c.create_text(x, y, text=text, fill=colour, font=font, anchor=anchor)
+
+    def draw_lines(self, pts, span, area, box, hline, curve, ring, tint, d, words):
+        """The moving part of the graph: every estimate's line, the artifact strip and the mark at "now"."""
+        k, s = self.k, SS
+        L, R, T, B = area
         t_now = pts[-1][0]
 
         def xs(t):
             return R - (t_now - t) / span * (R - L)
+
+        def ys(p):
+            return B - p * (B - T)
 
         sec_w = max(1.5, (R - L) / span)
 
@@ -545,41 +648,7 @@ class FocusApp(tk.Tk):
         for t, p, _, art in pts:
             if art:
                 x = xs(t)
-                c.create_rectangle(x - sec_w / 2, B + 4, x + sec_w / 2, B + 10, fill=LEVEL_COLORS["artifact"], outline="")
-
-        # optional raw (unsmoothed) line
-        if self.show_raw:
-            seg = []
-            for t, _, pr, art in pts:
-                if pr is None or art:
-                    if len(seg) >= 4:
-                        c.create_line(*seg, fill=blend(FG, 0.35), width=1)
-                    seg = []
-                    continue
-                seg += [xs(t), ys(pr)]
-            if len(seg) >= 4:
-                c.create_line(*seg, fill=blend(FG, 0.35), width=1)
-
-        # the other estimates: a thin line each in its own colour, no fill, broken by artifacts and gaps
-        for key, _, colour, _ in EXTRAS:
-            if not self.show[key]:
-                continue
-            seg, prev_t, last2 = [], None, None
-            for t, p2, art in self.extra_hist[key]:
-                if t < t_now - span:
-                    continue
-                if p2 is None or art or (prev_t is not None and t - prev_t > 2.5):
-                    if len(seg) >= 4:
-                        c.create_line(*seg, fill=colour, width=2)
-                    seg, prev_t = [], None
-                    continue
-                seg += [xs(t), ys(p2)]
-                prev_t, last2 = t, (t, p2)
-            if len(seg) >= 4:
-                c.create_line(*seg, fill=colour, width=2)
-            if last2:
-                x, y = xs(last2[0]), ys(last2[1])
-                c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=CARD, outline=colour, width=2)
+                box(x - sec_w / 2, B + 4 * k, x + sec_w / 2, B + 10 * k, LEVEL_COLORS["artifact"])
 
         # smoothed focus line, split into runs by zone; artifacts and gaps break the line
         runs, run, prev = [], [], None
@@ -598,27 +667,61 @@ class FocusApp(tk.Tk):
         if run:
             runs.append(run)
 
-        for run in runs:
-            z = run[-1][2]
-            col = LEVEL_COLORS[z]
-            line = [v for t, p, _ in run for v in (xs(t), ys(p))]
+        lines = []
+        for run in runs:                           # the tint under each run first; every line goes over it
+            col = LEVEL_COLORS[run[-1][2]]
+            line = thin([(xs(t), ys(p)) for t, p, _ in run], 1.5 * k)
             if len(run) == 1:
-                line += [line[0] + 0.5, line[1]]
-            poly = line + [line[-2], B, line[0], B]
-            c.create_polygon(*poly, fill=blend(col, 0.25), outline="")
-            c.create_line(*line, fill=col, width=3, capstyle="round", joinstyle="round")
+                line.append((line[0][0] + 0.5, line[0][1]))
+            lines.append((line, col))
+            tint(line, col)
+        # optional raw (unsmoothed) line
+        if self.show_raw:
+            seg = []
+            for t, _, pr, art in pts:
+                if pr is None or art:
+                    if len(seg) >= 2:
+                        curve(seg, blend(FG, 0.35), 1)
+                    seg = []
+                    continue
+                seg.append((xs(t), ys(pr)))
+            if len(seg) >= 2:
+                curve(seg, blend(FG, 0.35), 1)
+
+        # the other estimates: a thin line each in its own colour, no fill, broken by artifacts and gaps
+        for key, _, colour, _ in EXTRAS:
+            if not self.show[key]:
+                continue
+            seg, prev_t, last2 = [], None, None
+            for t, p2, art in self.extra_hist[key]:
+                if t < t_now - span:
+                    continue
+                if p2 is None or art or (prev_t is not None and t - prev_t > 2.5):
+                    if len(seg) >= 2:
+                        curve(seg, colour, 2)
+                    seg, prev_t = [], None
+                    continue
+                seg.append((xs(t), ys(p2)))
+                prev_t, last2 = t, (t, p2)
+            if len(seg) >= 2:
+                curve(seg, colour, 2)
+            if last2:
+                ring(xs(last2[0]), ys(last2[1]), 4, colour, 2)
+
+        for line, col in lines:
+            curve(line, col, 3)
 
         # current value marker
         last = next((h for h in reversed(pts) if h[1] is not None and not h[3]), None)
         if last:
             x, y = xs(last[0]), ys(last[1])
             col = LEVEL_COLORS[zone_of(last[1])]
-            c.create_line(L, y, R, y, fill=blend(col, 0.4), dash=(2, 3))
-            c.create_oval(x - 7, y - 7, x + 7, y + 7, fill=CARD, outline=col, width=3)
-            txt = f"{int(round(100 * last[1]))}%"
-            ty = min(max(y, T + 12), B - 12)
-            c.create_rectangle(x - 58, ty - 12, x - 14, ty + 12, fill=col, outline="")
-            c.create_text(x - 36, ty, text=txt, fill=BG, font=(FONT, 10, "bold"))
+            hline(L, R, y, blend(col, 0.4), dash=(2, 3))
+            ring(x, y, 7, col, 3)
+            ty = min(max(y, T + 12 * k), B - 12 * k)
+            d.rounded_rectangle(((x - 58 * k) * s, (ty - 12 * k) * s, (x - 14 * k) * s, (ty + 12 * k) * s),
+                                radius=4 * k * s, fill=col)
+            words.append((x - 36 * k, ty, f"{int(round(100 * last[1]))}%", BG, (FONT, 10, "bold"), "center"))
 
     # ------------------------------------------------------------ log
     def log(self, row, level, art):
@@ -653,6 +756,11 @@ class FocusApp(tk.Tk):
         if self.closed:
             return
         self.closed = True
+        try:
+            self.withdraw()                          # gone from the screen at once; letting go of the band can
+            self.update_idletasks()                  # take a few seconds
+        except tk.TclError:
+            pass
         self.stream.stop()
         if self.link is not None:
             self.link.close()

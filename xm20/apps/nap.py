@@ -66,7 +66,8 @@ from matplotlib.patches import Patch
 from xm20 import nap, sleepscore
 from xm20.profile import current_user, slug
 from xm20.stream import FS, XM20Stream
-from xm20.ui import BG, FG, DIM, PANEL, GREEN, GREY, FONT, beep, connection_status
+from xm20.ui import (BG, FG, DIM, PANEL, GREEN, GREY, FONT, beep, connection_status, fine_timer, fit_window,
+                     newest_time, sharp_windows, ui_scale)
 
 
 def arg(flag, default, cast=float, n=1):
@@ -117,7 +118,10 @@ BOXES = {True: {"prob": (0.82, 0.125), "hyp": (0.625, 0.165), "spec": (0.385, 0.
                 "trace": (0.065, 0.125)},
          False: {"spec": (0.585, 0.39), "ticks": (0.51, 0.06), "trace": (0.07, 0.2)}}
 # the live view
-LIVE_DRAW_S = 2.0          # the graphs are redrawn this often
+LIVE_DRAW_S = 10.0         # the upper graphs are drawn again this often, and at once when ezscore-f has a new reading
+FRAME_MS = 33              # the lowest graph, the signal itself, scrolls: a frame this often (30 a second)
+SHOW_DELAY_S = 0.25        # ... shown this late, so a burst of samples slides in from the right edge
+SCROLL_LEAD_S = 6.0        # ... worked out from this much more signal than is shown (see scroll_signal)
 LIVE_SCORE_S = 10.0        # ezscore-f is asked for a reading this often
 LIVE_MIN_WIDTH_S = 300.0   # the time axis starts 5 minutes wide and grows from there
 LIVE_STALE_S = 45.0        # a reading older than this is no longer shown as "now"
@@ -213,6 +217,20 @@ def keep_awake(on):
 
 
 # ------------------------------------------------------------------------------------------------ the viewer
+def scroll_signal(v, fs=FS):
+    """The signal for a line that scrolls: drift taken out as the mean of the 2 seconds before each sample, mains
+    hum as the mean of the last 5 samples. Each value depends only on what came before it, so a sample keeps its
+    height from frame to frame as newer ones arrive. (nap.clean_signal looks both ways in time: right for a still
+    picture, but the newest second of it changes with every new sample, and a scrolling line would wobble.) The
+    first 2 seconds of the result are not settled: scroll() keeps them off the screen."""
+    v = np.asarray(v, float)
+    k = np.arange(1, len(v) + 1)
+    total, n = np.cumsum(np.r_[0.0, v]), np.minimum(k, int(2 * fs))
+    v = v - (total[k] - total[k - n]) / n
+    total, n = np.cumsum(np.r_[0.0, v]), np.minimum(k, 5)
+    return (total[k] - total[k - n]) / n
+
+
 class SignalView(tk.Frame):
     """One nap, finished or still being recorded, laid out like ezscore's own figures: the chance ezscore-f
     gives each sleep stage, the stage it picked, the nap's frequencies, a dot per tick, and VIEW_S seconds of
@@ -224,7 +242,8 @@ class SignalView(tk.Frame):
         super().__init__(master, bg=BG)
         self.reading = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 15, "bold"))     # live only: see set_live()
         self.chances = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 10))
-        self.fig = Figure(figsize=(8.7, 5.2), dpi=100, facecolor=BG)
+        # 100 dots an inch on a screen at 100%, more on one scaled up, so letters and lines keep their size
+        self.fig = Figure(figsize=(8.7, 5.2), dpi=100 * ui_scale(self), facecolor=BG)
         self.axes = {name: self.fig.add_axes([GRAPH_X, y, GRAPH_W, h]) for name, (y, h) in BOXES[True].items()}
         self.ax_prob, self.ax_hyp, self.ax_spec = self.axes["prob"], self.axes["hyp"], self.axes["spec"]
         self.ax_ticks, self.ax_trace = self.axes["ticks"], self.axes["trace"]
@@ -232,9 +251,14 @@ class SignalView(tk.Frame):
         self.rows, self.source = [], ""                       # the ezscore-f readings drawn, and where they are from
         self.canvas = FigureCanvasTkAgg(self.fig, master=self)
         self.canvas.get_tk_widget().config(bg=BG, highlightthickness=0)
-        self.canvas.get_tk_widget().pack()
         self.readout = tk.Label(self, text=self.HELP, bg=BG, fg=DIM, font=(FONT, 10))
-        self.readout.pack(pady=(2, 0))
+        self.readout.pack(side="bottom", pady=(2, 0))
+        self.canvas.get_tk_widget().pack(fill="both", expand=True)      # the graphs take the room the window has
+        self.canvas.mpl_connect("draw_event", self.on_draw)
+        self.canvas.mpl_connect("resize_event", self.on_resize)
+        self.titled = None                                    # the stage graph's title, its key, the title's wordings
+        self.kept = None                                      # live: the picture of the lowest graph without its line
+        self.moving = None                                    # live: that line, the tick marks and the key marks
         self.canvas.mpl_connect("button_press_event", self.on_click)
         self.canvas.mpl_connect("motion_notify_event", self.on_move)
         self.canvas.mpl_connect("figure_leave_event", lambda e: self.readout.config(text=self.HELP))
@@ -373,10 +397,13 @@ class SignalView(tk.Frame):
         prob.set_ylim(0, 1)
         prob.set_yticks([0, 0.5, 1])
         prob.set_yticklabels(["0", "0.5", "1"])
-        prob.set_title(f"Chance of each stage (ezscore-f, {self.source})", loc="left", color=DIM, fontsize=9, pad=5)
-        prob.legend(handles=[Patch(color=EZ_COLOUR[k], label=name) for k, name in EZ_STACK], loc="lower right", ncol=6,
-                    frameon=False, bbox_to_anchor=(1.0, 1.0), fontsize=8, labelcolor=DIM, handlelength=1,
-                    columnspacing=1.2, borderaxespad=0.25)
+        title = prob.set_title(f"Chance of each stage (ezscore-f, {self.source})", loc="left", color=DIM, fontsize=9,
+                               pad=5)
+        key = prob.legend(handles=[Patch(color=EZ_COLOUR[k], label=name) for k, name in EZ_STACK], loc="lower right",
+                          ncol=6, frameon=False, bbox_to_anchor=(1.0, 1.0), fontsize=8, labelcolor=DIM, handlelength=1,
+                          columnspacing=1.2, borderaxespad=0.25)
+        self.titled = (title, key, [title.get_text(), f"Stage chances ({self.source})", "Stage chances", ""])
+        self.fit_title()
         if not len(s):
             prob.text(0.5, 0.5, "no reading yet", transform=prob.transAxes, color=DIM, fontsize=8, ha="center", va="center")
 
@@ -400,34 +427,109 @@ class SignalView(tk.Frame):
         ax, a = self.ax_trace, self.keys
         start = min(max(self.at - VIEW_S / 2, 0.0), max(0.0, self.dur - VIEW_S))
         end = start + VIEW_S
-        seg = self.x[int(start * FS):int(end * FS)]
         ax.clear()
         self.style(ax)
-        ax.plot(start + np.arange(len(seg)) / FS, seg, color=SIGNAL_C, linewidth=0.8)
-        ax.set_xlim(start, end)
         ax.set_ylim(-self.amp, self.amp)
         ax.set_yticks([])
         ax.spines["left"].set_visible(False)
-        marks = np.arange(np.ceil(start / 5) * 5, end + 0.01, 5)
-        ax.set_xticks(marks)
-        ax.set_xticklabels([nap.clock(m) for m in marks])
-        what = "The last 30 seconds of the signal" if self.live else f"The signal from {nap.clock(start)} to {nap.clock(end)}"
-        ax.set_title(what + " (drift and mains hum taken out; the same height scale throughout)", loc="left",
-                     color=DIM, fontsize=9, pad=6)
-        for t, rt in zip(a["ticks"], a["rts"]):
-            if start <= t - a["start"] <= end:
-                ax.axvline(t - a["start"], color=GREY, linewidth=1)
-                ax.text(t - a["start"], self.amp * 0.95, " tick" + ("" if rt is not None or self.live else ", not answered"),
-                        color=DIM, fontsize=8, va="top")
-        presses = [p - a["start"] for p in self.info.get("presses", []) if start <= p - a["start"] <= end]
-        ax.plot(presses, [-self.amp * 0.86] * len(presses), linestyle="none", marker="^", markersize=6, color=FG)
-        for p in presses:
-            ax.text(p, -self.amp * 0.86, "  key", color=DIM, fontsize=8, va="center")
+        self.kept = self.moving = None
+        if self.live:
+            # The time axis counts back from now, so nothing on this graph moves but the line and the marks:
+            # scroll() draws those each frame over a kept picture of the rest (on_draw keeps it).
+            ax.set_xlim(-VIEW_S, 0)
+            marks = np.arange(-VIEW_S, 0.01, 5)
+            ax.set_xticks(marks)
+            ax.set_xticklabels(["now" if m == 0 else f"{-m:.0f} s ago" for m in marks])
+            ax.set_title("The last 30 seconds of the signal (drift and mains hum taken out; the same height scale "
+                         "throughout)" + ("      grey line = tick,  triangle = key press" if self.ticks_row else ""),
+                         loc="left", color=DIM, fontsize=9, pad=6)
+            self.moving = (ax.plot([], [], color=GREY, linewidth=1, animated=True)[0],
+                           ax.plot([], [], color=SIGNAL_C, linewidth=0.8, animated=True)[0],
+                           ax.plot([], [], linestyle="none", marker="^", markersize=6, color=FG, animated=True)[0])
+        else:
+            seg = self.x[int(start * FS):int(end * FS)]
+            ax.plot(start + np.arange(len(seg)) / FS, seg, color=SIGNAL_C, linewidth=0.8)
+            ax.set_xlim(start, end)
+            marks = np.arange(np.ceil(start / 5) * 5, end + 0.01, 5)
+            ax.set_xticks(marks)
+            ax.set_xticklabels([nap.clock(m) for m in marks])
+            ax.set_title(f"The signal from {nap.clock(start)} to {nap.clock(end)} (drift and mains hum taken out; "
+                         "the same height scale throughout)", loc="left", color=DIM, fontsize=9, pad=6)
+            for t, rt in zip(a["ticks"], a["rts"]):
+                if start <= t - a["start"] <= end:
+                    ax.axvline(t - a["start"], color=GREY, linewidth=1)
+                    ax.text(t - a["start"], self.amp * 0.95, " tick" + ("" if rt is not None else ", not answered"),
+                            color=DIM, fontsize=8, va="top")
+            presses = [p - a["start"] for p in self.info.get("presses", []) if start <= p - a["start"] <= end]
+            ax.plot(presses, [-self.amp * 0.86] * len(presses), linestyle="none", marker="^", markersize=6, color=FG)
+            for p in presses:
+                ax.text(p, -self.amp * 0.86, "  key", color=DIM, fontsize=8, va="center")
         for mark in self.span:
             mark.remove()
         self.span = [self.ax_spec.axvspan(start / 60, end / 60, facecolor=FG, edgecolor="none", alpha=0.3),
                      self.ax_spec.axvspan(start / 60, end / 60, facecolor="none", edgecolor=BG, linewidth=1.4)]
         self.canvas.draw_idle()
+
+    # ------------------------------------------------------------ live: the signal scrolls
+    def on_resize(self, _event):
+        self.kept = None
+        self.fit_title()
+
+    def fit_title(self):
+        """A narrow window: the stage graph's title takes a shorter wording before it runs into the colour key."""
+        if not self.titled:
+            return
+        title, key, wordings = self.titled
+        try:
+            paper = self.canvas.get_renderer()
+            for text in wordings:
+                title.set_text(text)
+                if title.get_window_extent(paper).x1 < key.get_tightbbox(paper).x0 - 6:
+                    break
+        except Exception:  # noqa: BLE001 - a graph already replaced, or a canvas that cannot measure yet
+            pass
+
+    def on_draw(self, _event):
+        """The whole figure was just drawn (a new reading, the window resized): keep the lowest graph as it is
+        now, without its line, for scroll() to draw over."""
+        if self.live and self.moving is not None:
+            self.kept = self.canvas.copy_from_bbox(self.ax_trace.bbox)
+            for artist in self.moving:
+                self.ax_trace.draw_artist(artist)
+
+    def scroll(self, now, raw_t, raw_v, ticks=(), presses=()):
+        """Live, every frame: the newest VIEW_S seconds of the signal, each sample at its own time on the band's
+        even clock (ui.newest_time), so the line slides evenly although the samples arrive in bursts.
+        raw_t, raw_v: the recording so far, or its newest part; ticks, presses: when they were, as clock times."""
+        if not self.live or self.kept is None or self.moving is None:
+            return
+        tick_marks, line, key_marks = self.moving
+        edge = now - SHOW_DELAY_S                             # the moment at the graph's right edge
+        n = min(len(raw_t), len(raw_v), int((VIEW_S + SCROLL_LEAD_S) * FS))
+        x = y = ()
+        if n >= 2:
+            t, v = np.asarray(raw_t[-n:], float), np.asarray(raw_v[-n:], float)
+            m = min(len(t), len(v))                           # the Bluetooth thread may have added one in between
+            t, v = t[-m:], v[-m:]
+            breaks = np.flatnonzero(np.diff(t) > 0.5)         # the band dropped out: only what came after it
+            if len(breaks):
+                t, v = t[breaks[-1] + 1:], v[breaks[-1] + 1:]
+            if len(v) >= 2:
+                y = scroll_signal(v)
+                x = (newest_time(t) - edge) - np.arange(len(y))[::-1] / FS
+                shown = x >= -VIEW_S - 0.5
+                if len(y) > 2 * FS:                           # the first 2 s are not settled: keep them out of sight
+                    shown[:int(2 * FS)] = False
+                x, y = x[shown], y[shown]
+        line.set_data(x, y)
+        at = [t - edge for t in ticks[-12:] if -VIEW_S <= t - edge <= 0]
+        tick_marks.set_data(np.repeat(at, 3), np.tile([-self.amp, self.amp, np.nan], len(at)))
+        at = [p - edge for p in presses[-40:] if -VIEW_S <= p - edge <= 0]
+        key_marks.set_data(at, [-self.amp * 0.86] * len(at))
+        self.canvas.restore_region(self.kept)
+        for artist in self.moving:
+            self.ax_trace.draw_artist(artist)
+        self.canvas.blit(self.ax_trace.bbox)
 
     # ------------------------------------------------------------ moving about
     def move(self, seconds):
@@ -482,9 +584,11 @@ def reading_text(scorer, readings, now, started):
 # ------------------------------------------------------------------------------------------------ the app
 class NapApp(tk.Tk):
     def __init__(self):
+        sharp_windows()
+        fine_timer()
         super().__init__()
         self.title("XM20 nap recorder" + (" (simulation)" if SIM else ""))
-        self.geometry("900x770")
+        self.k = fit_window(self, 900, 770, 720, 560)
         self.configure(bg=BG)
         self.user = slug(USER or current_user() or "")
         self.minutes = MINUTES
@@ -503,6 +607,7 @@ class NapApp(tk.Tk):
         self.scorer = None                        # ezscore-f, loaded beside the app while the live view is on
         self.live = []                            # its readings in this nap: [time, stage, six chances]
         self.next_draw = self.next_score = 0.0
+        self.drawn_live = 0                       # how many readings the graphs showed when last drawn
         self.auto_due = []                        # --auto: when the fake sleeper presses
 
         self.sound = None if SHOW else Sound()
@@ -517,7 +622,7 @@ class NapApp(tk.Tk):
         self.status.pack(pady=(14, 0))
         self.head = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 26, "bold"))
         self.head.pack(pady=(26, 8))
-        self.body = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 13), justify="center", wraplength=780)
+        self.body = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 13), justify="center", wraplength=int(780 * self.k))
         self.body.pack()
         self.keys = tk.Label(self, text="", bg=BG, fg=DIM, font=("Consolas", 12), justify="left")
         self.keys.pack(pady=(22, 0))
@@ -612,7 +717,7 @@ class NapApp(tk.Tk):
             self.body.config(font=(FONT, 11), fg=DIM)
             self.keys.pack_forget()
             self.view.set_live(True)
-            self.view.pack(pady=(4, 0))
+            self.view.pack(fill="both", expand=True, pady=(4, 0))
             return
         if not WINDOW:
             self.attributes("-fullscreen", True)
@@ -660,7 +765,7 @@ class NapApp(tk.Tk):
         self.body.config(font=(FONT, 11), fg=DIM)
         self.keys.pack_forget()
         self.view.set_live(False)
-        self.view.pack(pady=(6, 0))
+        self.view.pack(fill="both", expand=True, pady=(6, 0))
         self.show_nap()
 
     def show_nap(self):
@@ -762,6 +867,11 @@ class NapApp(tk.Tk):
                 self.show_nap()
 
     def close(self):
+        try:
+            self.withdraw()                       # gone from the screen at once: saving the nap and letting go of
+            self.update_idletasks()               # the band can take a few seconds
+        except tk.TclError:
+            pass
         if self.phase in ("nap", "alarm"):
             self.end_nap("closed")
         keep_awake(False)
@@ -817,9 +927,12 @@ class NapApp(tk.Tk):
                 if self.scorer is not None:
                     self.live += [[round(t, 1), stage, *chances] for t, stage, chances in self.scorer.take()]
                 self.view.set_reading(*self.reading_text(now))
-                if now >= self.next_draw:
-                    self.draw_live(now)
+                if now >= self.next_draw or len(self.live) != self.drawn_live:
+                    self.draw_live(now)                              # everything: a quarter of a second
+                    self.drawn_live = len(self.live)
                     self.next_draw = time.time() + LIVE_DRAW_S       # counted from the end of the drawing
+                else:
+                    self.view.scroll(now, self.raw_t, self.raw_v, self.ticks, self.presses)     # only the signal
             if AUTO and self.phase == "nap" and self.auto_due and now >= self.auto_due[0]:
                 self.auto_due.pop(0)
                 self.press(now)
@@ -828,7 +941,10 @@ class NapApp(tk.Tk):
         elif self.phase == "done" and AUTO:
             self.close()
             return
-        self.after(40, self.loop)
+        if self.live_view and self.phase in ("nap", "alarm"):        # the signal scrolls: a frame every FRAME_MS
+            self.after(max(1, FRAME_MS - int((time.time() - now) * 1000)), self.loop)
+        else:
+            self.after(40, self.loop)
 
 
 def main():

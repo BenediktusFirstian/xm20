@@ -57,7 +57,8 @@ from xm20.stream import XM20Stream, FS
 from xm20.profile import current_user, set_current, is_shared
 from xm20.focus_model import (extract_row, save_session, list_sessions, append_session_index, train, format_report,
                               load_rows, clean_rows, load_meta, slug, rebuild_shared, known_users, FEATURE_VERSION)
-from xm20.ui import BG, FG, DIM, PANEL, GREEN, ORANGE, RED, BLUE, FONT, beep, connection_status
+from xm20.ui import (BG, FG, DIM, PANEL, GREEN, ORANGE, RED, BLUE, FONT, beep, connection_status, SmoothDot,
+                     fine_timer, fit_window, sharp_windows)
 
 
 def arg(flag, default=None, cast=str):
@@ -79,8 +80,10 @@ TASK = arg("--task", "mixed")             # "mixed" (letters and typing take tur
 FOCUS_TASKS = {"mixed": ("letters", "typing"), "letters": ("letters",), "typing": ("typing",),
                "subtract": ("subtract",)}
 DISCARD_S, INTRO_S = 3, 5
+# Layout pixels, multiplied by the screen's scaling in the window (self.k; the dot's place is self.cx, self.cy)
 CANVAS_W, CANVAS_H = 820, 200             # wide enough for the typing line; the dot is always at its centre
 DOT_Y = 100
+DOT_R_MAX = 60                            # the largest the dot gets (the breathing guide)
 TYPE_FONT = ("Consolas", 24)              # monospaced, so every character sits in a fixed slot
 # The one typing passage. Every typing block uses it; it loops if someone types past the end.
 PASSAGE = ("The old lighthouse stood at the end of a narrow road that few people used anymore. "
@@ -166,9 +169,16 @@ class CollectApp(tk.Tk):
     PICK_LABEL, PICK_RANGE, PICK_DEFAULT = "Blocks", range(MIN_BLOCKS, MAX_BLOCKS + 1), BLOCKS
 
     def __init__(self):
+        sharp_windows()
+        fine_timer()
         super().__init__()
         self.title(self.TITLE + (" (simulation)" if SIM else ""))
-        self.geometry("880x660")
+        self.k = k = fit_window(self, 880, 660)
+
+        def px(v):
+            return int(round(v * k))
+
+        self.px = px
         self.configure(bg=BG)
         self.resizable(False, False)
         self.stream = XM20Stream(sim=SIM)
@@ -179,21 +189,26 @@ class CollectApp(tk.Tk):
 
         self.status = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 11))
         self.status.pack(pady=(14, 0))
-        self.instr = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 26, "bold"), wraplength=800, justify="center")
+        self.instr = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 26, "bold"), wraplength=px(800), justify="center")
         self.instr.pack(pady=(18, 6))
-        self.sub = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 14), wraplength=780, justify="center")
+        self.sub = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 14), wraplength=px(780), justify="center")
         self.sub.pack()
         # one canvas for the dot, the breathing circle and the letters, so the gaze never has to move
-        self.canvas = tk.Canvas(self, width=CANVAS_W, height=CANVAS_H, bg=BG, highlightthickness=0)
+        self.canvas = tk.Canvas(self, width=px(CANVAS_W), height=px(CANVAS_H), bg=BG, highlightthickness=0)
         self.canvas.pack(pady=4)
+        self.cx, self.cy = px(CANVAS_W) // 2, px(DOT_Y)
+        # The dot stays on the canvas for good: soft-edged and of any size, so the breathing guide grows evenly.
+        # Everything else drawn on the canvas carries the tag "over" and is what a redraw throws away.
+        self.dot = SmoothDot(self.canvas, self.cx, self.cy, DOT_R_MAX * k)
+        self.dot_state = None                     # what draw_dot drew last: (r, text, colour)
         self.type_cw = tkfont.Font(family=TYPE_FONT[0], size=TYPE_FONT[1]).measure("0")
         self.bind("<Key>", self.on_key)           # typing blocks; every widget's events reach the window binding
         self.count = tk.Label(self, text="", bg=BG, fg=FG, font=(FONT, 40, "bold"))
         self.count.pack()
         style = ttk.Style(self)
         style.theme_use("default")
-        style.configure("x.Horizontal.TProgressbar", troughcolor=PANEL, background=BLUE, thickness=14)
-        self.bar = ttk.Progressbar(self, length=640, mode="determinate", style="x.Horizontal.TProgressbar")
+        style.configure("x.Horizontal.TProgressbar", troughcolor=PANEL, background=BLUE, thickness=px(14))
+        self.bar = ttk.Progressbar(self, length=px(640), mode="determinate", style="x.Horizontal.TProgressbar")
         self.bar.pack(pady=(6, 0))
         self.blocks_lbl = tk.Label(self, text="", bg=BG, fg=DIM, font=("Consolas", 12))
         self.blocks_lbl.pack(pady=(8, 0))
@@ -223,7 +238,7 @@ class CollectApp(tk.Tk):
             b.bind("<Button-1>", lambda e, n=n: self.set_blocks(n))
             self.block_btns[n] = b
         self.user_info = tk.Label(self.name_frame, text="", bg=BG, fg=DIM, font=(FONT, 11), justify="left",
-                                  anchor="w", wraplength=720)
+                                  anchor="w", wraplength=px(720))
         self.user_info.grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 0))
         hint = []
         users = [u for u in known_users() if not is_shared(u)]
@@ -258,6 +273,7 @@ class CollectApp(tk.Tk):
         self.force = False
         self.last_sample_t = 0
         self.train_result = None
+        self.status_t, self.conn = 0.0, None      # when the status line was last worked out, and what it said
         self.show_name()
         self.after(50, self.tick)
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -291,21 +307,29 @@ class CollectApp(tk.Tk):
 
     # ------------------------------------------------------------ drawing helpers
     def draw_dot(self, r=12, text="", colour=BLUE):
+        """The dot (r in layout pixels, fractions welcome), with a letter over it if text is given. Called on
+        every tick: nothing is touched unless something changed."""
+        state = (round(r, 2), text, colour)
+        if state == self.dot_state:
+            return
         c = self.canvas
-        c.delete("all")
-        cx, cy = CANVAS_W // 2, DOT_Y
-        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=colour, outline="")
-        if text:
-            c.create_text(cx, cy, text=text, fill=FG, font=(FONT, 64, "bold"))
+        if self.dot_state is None or text != self.dot_state[1]:
+            c.delete("over")
+            if text:
+                c.create_text(self.cx, self.cy, text=text, fill=FG, font=(FONT, 64, "bold"), tags="over")
+        self.dot.draw(r * self.k, colour)
+        self.dot_state = state
 
     def draw_typing(self):
         """One line of the passage through the screen centre, the character to type right above the dot.
         Typed characters slide off to the left (grey if right, red and underlined if wrong)."""
-        c = self.canvas
-        c.delete("all")
-        cx, cw, pos = CANVAS_W // 2, self.type_cw, self.type_pos
-        y = DOT_Y - 44
-        ahead = (CANVAS_W // 2 - 10) // cw
+        c, px = self.canvas, self.px
+        c.delete("over")
+        self.dot_state = None
+        cx, cw, pos = self.cx, self.type_cw, self.type_pos
+        y = self.cy - px(44)
+        top, under, bottom = y - px(22), y + px(20), y + px(24)      # the slot of one character, and its underline
+        ahead = (cx - px(10)) // cw
         for i in range(max(0, pos - ahead // 2), pos + ahead + 1):
             x = cx + (i - pos) * cw
             colour = FG
@@ -313,12 +337,12 @@ class CollectApp(tk.Tk):
                 ok = self.type_marks[i]
                 colour = DIM if ok else RED
                 if not ok:
-                    c.create_rectangle(x - cw / 2, y + 20, x + cw / 2, y + 24, fill=RED, outline="")
+                    c.create_rectangle(x - cw / 2, under, x + cw / 2, bottom, fill=RED, outline="", tags="over")
             elif i == pos:
-                c.create_rectangle(x - cw / 2 - 1, y - 22, x + cw / 2 + 1, y + 24, fill=PANEL, outline="")
-                c.create_rectangle(x - cw / 2, y + 20, x + cw / 2, y + 24, fill=BLUE, outline="")
-            c.create_text(x, y, text=PASSAGE_LOOP[i % len(PASSAGE_LOOP)], fill=colour, font=TYPE_FONT)
-        c.create_oval(cx - 6, DOT_Y - 6, cx + 6, DOT_Y + 6, fill=BLUE, outline="")
+                c.create_rectangle(x - cw / 2 - 1, top, x + cw / 2 + 1, bottom, fill=PANEL, outline="", tags="over")
+                c.create_rectangle(x - cw / 2, under, x + cw / 2, bottom, fill=BLUE, outline="", tags="over")
+            c.create_text(x, y, text=PASSAGE_LOOP[i % len(PASSAGE_LOOP)], fill=colour, font=TYPE_FONT, tags="over")
+        self.dot.draw(6 * self.k, BLUE)
 
     def current_task(self):
         return self.tasks[self.block_i] if self.block_i < len(self.tasks) else None
@@ -553,8 +577,11 @@ class CollectApp(tk.Tk):
         s = self.stream
         now = time.time()
         el = now - self.phase_t0
-        text, col, connected, contact = connection_status(s)
-        self.status.config(text=f"{text}      samples {s.samples}", fg=col)
+        if now - self.status_t >= 0.1:            # not on every frame of the breathing guide
+            self.status_t = now
+            self.conn = connection_status(s)
+            self.status.config(text=f"{self.conn[0]}      samples {s.samples}", fg=self.conn[1])
+        _, _, connected, contact = self.conn
 
         if self.phase == "contact":
             good = connected and contact != "off"         # a weak contact is usable: the hum is filtered out
@@ -587,10 +614,13 @@ class CollectApp(tk.Tk):
                     self.type_key(want if random.random() > 0.05 else "#")
             elif label == "relax":
                 cycle = BREATH_IN + BREATH_OUT
-                t = el % cycle
-                frac = t / BREATH_IN if t < BREATH_IN else 1 - (t - BREATH_IN) / BREATH_OUT
-                self.draw_dot(r=int(14 + 40 * frac))
-                self.count.config(text="breathe in" if t < BREATH_IN else "breathe out", fg=DIM)
+                t = el % cycle                    # eased at both ends, so the dot turns round without a jerk
+                frac = (0.5 - 0.5 * math.cos(math.pi * t / BREATH_IN) if t < BREATH_IN
+                        else 0.5 + 0.5 * math.cos(math.pi * (t - BREATH_IN) / BREATH_OUT))
+                self.draw_dot(r=14 + 40 * frac)
+                way = "breathe in" if t < BREATH_IN else "breathe out"
+                if self.count.cget("text") != way:
+                    self.count.config(text=way, fg=DIM)
             else:
                 self.draw_dot()
                 self.count.config(text=f"{int(max(left, 0)) + (1 if left > 0 else 0)}")
@@ -622,8 +652,9 @@ class CollectApp(tk.Tk):
         elif self.phase == "answer":
             if el > ANSWER_TIMEOUT_S:
                 self.submit_answer()
-        if self.phase != "done":
-            self.after(50, self.tick)
+        if self.phase != "done":                  # the breathing guide moves all the time: about 60 frames a second
+            breathing = self.phase == "block" and self.block_i < len(self.blocks) and self.blocks[self.block_i] == "relax"
+            self.after(16 if breathing else 50, self.tick)
 
     # ------------------------------------------------------------ results
     def finish(self):
@@ -726,13 +757,18 @@ class CollectApp(tk.Tk):
         self.summary.insert("1.0", report)
         print(report)
         self.btn.config(text="Close", command=self.close)
-        self.btn.pack(side="left", padx=(220, 10), pady=6)
+        self.btn.pack(side="left", padx=(self.px(220), 10), pady=6)
         self.btn2.config(text="Collect another session", command=self.start)
         self.btn2.pack(side="left", pady=6)
         if AUTO:
             self.after(2500, self.close)
 
     def close(self):
+        try:
+            self.withdraw()                      # gone from the screen at once; letting go of the band can take
+            self.update_idletasks()              # a few seconds
+        except tk.TclError:
+            pass
         self.stream.stop()
         self.destroy()
 

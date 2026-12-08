@@ -28,14 +28,15 @@ from datetime import datetime
 
 from xm20.paths import DATA_DIR
 from xm20.profile import current_user
-from xm20.ui import BG, FG, DIM, PANEL, BLUE, GREEN, FONT
+from xm20.ui import BG, FG, DIM, PANEL, BLUE, GREEN, FONT, SmoothDot, fine_timer, sharp_windows, ui_scale
 
 IN_SHARE = 0.4                    # of each breath: 4 s in, 6 s out at six a minute
 RATE_MIN, RATE_MAX = 4.5, 7.0     # the range resonance breathing is practised in
 LOG = os.path.join(DATA_DIR, "breathe_log.csv")
 LOG_FIELDS = ["time", "user", "minutes", "rate", "calm_before", "calm_after"]
-SIZE = 520
+SIZE = 520                        # layout pixels: multiplied by the screen's scaling (ui_scale)
 R_MIN, R_MAX = 30, 190
+FRAME_MS = 16                     # the dot is drawn again this often: about 60 times a second
 
 
 def arg(flag, default, cast=float):
@@ -76,7 +77,10 @@ def log_break(minutes, rate, before, after, user=None, path=None):
 
 class BreatheApp(tk.Tk):
     def __init__(self):
+        sharp_windows()
+        fine_timer()
         super().__init__()
+        self.k = k = ui_scale(self)
         self.title("XM20 breathing break")
         self.configure(bg=BG)
         self.resizable(False, False)
@@ -84,12 +88,14 @@ class BreatheApp(tk.Tk):
         self.head.pack(pady=(22, 4))
         self.sub = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 13), justify="center")
         self.sub.pack()
-        self.canvas = tk.Canvas(self, width=SIZE, height=SIZE - 80, bg=BG, highlightthickness=0)
-        self.canvas.pack(padx=30, pady=(6, 6))
-        self.dot = self.canvas.create_oval(0, 0, 0, 0, fill=BLUE, outline="")
+        self.canvas = tk.Canvas(self, width=int(SIZE * k), height=int((SIZE - 80) * k), bg=BG, highlightthickness=0)
+        self.canvas.pack(padx=int(30 * k), pady=(6, 6))
+        # a soft-edged dot that can be any size, not only whole pixels: it grows evenly (Tk's own oval steps)
+        self.dot = SmoothDot(self.canvas, SIZE * k / 2, (SIZE - 80) * k / 2, R_MAX * k)
         self.foot = tk.Label(self, text="", bg=BG, fg=DIM, font=(FONT, 12))
         self.foot.pack(pady=(0, 18))
         self.before = self.after_rating = None
+        self.said = None                          # the words on screen while breathing
         self.t0 = self.done_s = 0.0
         self.bind("<Key>", self.on_key)
         self.protocol("WM_DELETE_WINDOW", self.finish)
@@ -98,13 +104,10 @@ class BreatheApp(tk.Tk):
         self.tick()
 
     def draw(self, frac, colour=BLUE):
-        r = R_MIN + (R_MAX - R_MIN) * frac
-        cx, cy = SIZE / 2, (SIZE - 80) / 2
-        self.canvas.coords(self.dot, cx - r, cy - r, cx + r, cy + r)
-        self.canvas.itemconfig(self.dot, fill=colour)
+        self.dot.draw((R_MIN + (R_MAX - R_MIN) * frac) * self.k, colour)
 
     def ask(self, phase):
-        self.phase, self.phase_t0 = phase, time.time()
+        self.phase, self.phase_t0, self.said = phase, time.time(), None
         self.head.config(text="How calm do you feel right now?")
         self.sub.config(text="1  not at all      2      3      4      5  very calm\npress a number key")
         self.foot.config(text=f"{MINUTES:g} min at {RATE:g} breaths a minute.  Esc ends early." if phase == "before"
@@ -167,10 +170,13 @@ class BreatheApp(tk.Tk):
             else:
                 frac, way = breath(el, RATE)
                 self.draw(frac)
-                self.head.config(text="breathe in" if way == "in" else "breathe out")
-                self.foot.config(text=f"{int(left) // 60}:{int(left) % 60:02d} left")
+                said = ("breathe in" if way == "in" else "breathe out", f"{int(left) // 60}:{int(left) % 60:02d} left")
+                if said != self.said:                    # the words change once a second at most: leave them alone
+                    self.said = said                     # between, so each frame is only the dot
+                    self.head.config(text=said[0])
+                    self.foot.config(text=said[1])
         if self.phase != "done":
-            self.after(25, self.tick)
+            self.after(FRAME_MS if self.phase == "breathe" else 50, self.tick)
 
 
 def main():

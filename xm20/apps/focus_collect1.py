@@ -54,8 +54,7 @@ from xm20.profile import set_current, is_shared
 from xm20.focus_model import (extract_row, save_session, append_session_index, load_rows, clean_rows, load_meta,
                               list_sessions, slug, format_report, FEATURE_VERSION, STEADY_TASK)
 from xm20.ui import BG, FG, DIM, PANEL, GREEN, ORANGE, BLUE, FONT, beep, connection_status
-from xm20.apps.focus_collect import (CollectApp, SIM, AUTO, arg, CANVAS_W, DOT_Y, INTRO_S, CONTACT_GOOD_S,
-                                     CONTACT_TIMEOUT_S)
+from xm20.apps.focus_collect import CollectApp, SIM, AUTO, arg, INTRO_S, CONTACT_GOOD_S, CONTACT_TIMEOUT_S
 
 RUNS = min(3, max(1, arg("--runs", 3, int)))
 RUN_S = arg("--run-s", 360.0, float)
@@ -191,8 +190,11 @@ class Collect1App(CollectApp):
         """The letter `cur` `frac` of the way in, over `prev` on its way out. The stronger one is drawn on top."""
         c = self.canvas
         if self.fade_items is None:
-            c.delete("all")
-            self.fade_items = tuple(c.create_text(CANVAS_W // 2, DOT_Y, text="", font=LETTER_FONT) for _ in range(2))
+            c.delete("over")
+            self.dot.draw(0, BG)                      # the letters stand where the dot was
+            self.dot_state = None
+            self.fade_items = tuple(c.create_text(self.cx, self.cy, text="", font=LETTER_FONT, tags="over")
+                                    for _ in range(2))
         a, b = self.fade_items
         step = int(round(frac * FADE_STEPS))
         c.itemconfig(a, text=prev, fill=SHADES[FADE_STEPS - step])
@@ -490,7 +492,7 @@ class Collect1App(CollectApp):
         self.summary.insert("1.0", report)
         print(report)
         self.btn.config(text="Close", command=self.close)
-        self.btn.pack(side="left", padx=(220, 10), pady=6)
+        self.btn.pack(side="left", padx=(self.px(220), 10), pady=6)
         self.btn2.config(text="Collect another session", command=self.start)
         self.btn2.pack(side="left", pady=6)
         if AUTO:

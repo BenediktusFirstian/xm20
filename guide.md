@@ -34,7 +34,8 @@ python xm20.py <command>
 
 Run `python xm20.py` alone to list them. On Windows you can also double-click a file in `launchers/`.
 
-Only one app can use the band at a time, so close one window before starting the next. Close the XNeuro phone
+Only one app can use the band at a time, so close one window before starting the next, or start
+`python xm20.py hub` first: while it runs, every app reads the band through it. Close the XNeuro phone
 app too, because it holds the band's connection.
 
 ### First time, in this order
@@ -70,6 +71,8 @@ The other apps connect to the same saved band.
 | `adapt` | Warms the screen and changes the sound when focus stays low | yes |
 | `flappy` | Flappy Bird, played by clenching your jaw | yes |
 | `breathe` | A 4-minute paced breathing break | no |
+| `switch` | Hold a jaw clench for about a second to press Ctrl+Tab (or other keys) in the window you work in | yes |
+| `hub` | Shares the band so several apps can run at once: start it first and leave it open | yes |
 | `nap_viewer` | Just the live view: the signal as it comes in and the ezscore-f sleep scorer's reading. No ticks, no alarm, nothing saved | yes |
 | `nap` | Nap recorder: records a nap with a quiet tick every 20 to 30 s that you answer with a key, wakes you, then shows the recorded signal. `V` before the nap shows the signal and the ezscore-f sleep scorer's reading live instead of a black screen | yes (`nap --show` opens saved naps without it) |
 
@@ -107,7 +110,8 @@ pyproject.toml       project settings, used by pip install -e .
 
 xm20/                the code
   cli.py             matches each command to its app or tool
-  stream.py          talks to the band over Bluetooth; finds blinks and clenches
+  stream.py          talks to the band over Bluetooth (or through the hub); finds blinks and clenches
+  clench_switch.py   the clench switch's rules: what counts as a long clench, and pressing the keys
   features.py        the signal maths: turns raw EEG into numbers
   focus_model.py     the focus model: training, testing, live levels
   rawfocus.py        a focus estimate that needs no calibration
@@ -122,7 +126,8 @@ xm20/                the code
   paths.py           where data/ and models/ live
   svm.py             an old copy of the first model, kept for reading only
   apps/              one file per command: focus_collect.py, focus_collect1.py, focus.py,
-                     viewer.py, drone.py, flappy.py, adapt.py, breathe.py, nap.py, nap_viewer.py, scan.py
+                     viewer.py, drone.py, flappy.py, adapt.py, breathe.py, nap.py, nap_viewer.py, scan.py,
+                     switch.py, hub.py
 
 launchers/           double-click .bat files for Windows
 tests/               automatic checks of the code

@@ -21,6 +21,7 @@ import pygame
 
 from xm20.stream import XM20Stream
 from xm20.profile import current_user
+from xm20.ui import GameWindow
 
 SIM = "--sim" in sys.argv
 W, H = 480, 700
@@ -131,7 +132,7 @@ def draw(screen, g, fonts, stream, scroll):
     pygame.draw.circle(body, WHITE, (24, 9), 6)
     pygame.draw.circle(body, BLACK, (26, 9), 3)
     pygame.draw.polygon(body, (255, 120, 0), [(30, 12), (40, 15), (30, 18)])
-    rot = pygame.transform.rotate(body, -angle)
+    rot = pygame.transform.rotozoom(body, -angle, 1.0)     # turned with soft edges (rotate() leaves steps)
     screen.blit(rot, rot.get_rect(center=(BIRD_X, int(g.y))))
     # score
     sc = big.render(str(g.score), True, WHITE)
@@ -171,8 +172,8 @@ def draw(screen, g, fonts, stream, scroll):
 
 def main():
     pygame.init()
-    screen = pygame.display.set_mode((W, H))
-    pygame.display.set_caption("XM20 Flappy - clench to flap" + (" (simulation)" if SIM else ""))
+    win = GameWindow(pygame, W, H, "XM20 Flappy - clench to flap" + (" (simulation)" if SIM else ""))
+    screen = win.surface                                # resizable; the picture itself stays W x H
     clock = pygame.time.Clock()
     fonts = (pygame.font.SysFont("arial", 56, bold=True),
              pygame.font.SysFont("arial", 26, bold=True),
@@ -185,7 +186,7 @@ def main():
     scroll = 0.0
     running = True
     while running:
-        dt = min(clock.tick(60) / 1000.0, 0.05)
+        dt = min(clock.tick(win.fps) / 1000.0, 0.05)
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 running = False
@@ -213,7 +214,8 @@ def main():
         if g.state == "play":
             scroll += PIPE_SPEED * dt
         draw(screen, g, fonts, stream, scroll)
-        pygame.display.flip()
+        win.flip()
+    win.close()                           # the window goes at once: letting go of the band can take a few seconds
     stream.stop()
     pygame.quit()
     print(f"best score {g.best}, clenches seen {stream.clench_count}")

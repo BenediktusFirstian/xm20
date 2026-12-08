@@ -35,6 +35,7 @@ Name screen: type a name, Tab cycles through known users, Up / Down pick the mod
 import math
 import random
 import sys
+import threading
 import time
 
 import pygame
@@ -45,7 +46,7 @@ from xm20.focus_model import (FocusClassifier, extract_row, LEVELS, level_index,
                               known_users, user_summary, SOURCE_LABELS)
 from xm20.rawfocus import RawFocus, WARMUP_S
 from xm20 import pretrained
-from xm20.ui import LEVEL_COLORS, connection_status
+from xm20.ui import LEVEL_COLORS, connection_status, GameWindow
 
 
 def arg(flag, default=None):
@@ -74,6 +75,7 @@ TRAIL_S = 60.0                     # seconds of focus history drawn behind the d
 TRAIL_PX = (DRONE_X - PANEL_W - 20) / TRAIL_S      # px per second of history
 TRAIL_DT = 0.1                     # trail sample spacing
 MARK_S = 15                        # a time mark every 15 s along the trail
+TRAIL_W = 4                        # the trail's thickness
 SPRING_K, SPRING_D = 7.0, 4.6      # drone eases toward the focus value: ~1 s to settle, no overshoot to speak of
 KB_RATE = 0.55                     # keyboard mode: altitude units per second
 
@@ -121,6 +123,9 @@ class Viewer:
         self.hold = False
         self.model_key = self.name_model = ARG_MODEL    # name_model: the pick on the name screen, loaded on Enter
         self.link = None              # the SingLEM / BrainFlow process: started when one of them is first chosen
+        self.users = []               # the saved names, read when the name screen opens (not on every frame)
+        self.busy = False             # a step of the models is running on its own thread (classify)
+        self.lock = threading.RLock()     # ... and holds this, as does a change of person or model
         self.set_user(user)
         self.state = "view"
         if ask_name:
@@ -129,21 +134,24 @@ class Viewer:
     # ------------------------------------------------------------ person
     def set_user(self, name):
         """Load this person's data (see focus_model.pick_source) and start a fresh view."""
-        self.user = slug(name)
-        if self.link is not None:                       # SingLEM's classifier belongs to one person
-            self.link.close()
-            self.link = None
-        self.models = {"svm": FocusClassifier(self.user), "nocal": RawFocus()}
-        self.set_model(self.model_key)
+        with self.lock:
+            self.user = slug(name)
+            if self.link is not None:                   # SingLEM's classifier belongs to one person
+                self.link.close()
+                self.link = None
+            self.models = {"svm": FocusClassifier(self.user), "nocal": RawFocus()}
+            self.set_model(self.model_key)
 
     def set_model(self, key):
         """Fly on this model from now on, with a fresh trail and fresh time shares."""
-        self.model_key = key
-        if key in pretrained.KEYS and self.link is None:
-            self.link = pretrained.LiveModels(self.user)
-            for k in pretrained.KEYS:
-                self.models[k] = pretrained.ModelFocus(self.link, k)
-        self.fresh_view()
+        with self.lock:
+            self.model_key = key
+            if key in pretrained.KEYS and self.link is None:
+                link = pretrained.LiveModels(self.user)
+                for k in pretrained.KEYS:
+                    self.models[k] = pretrained.ModelFocus(link, k)
+                self.link = link
+            self.fresh_view()
 
     def next_model(self, step=1):
         self.set_model(MODELS[(MODELS.index(self.model_key) + step) % len(MODELS)])
@@ -186,6 +194,7 @@ class Viewer:
         self.name_buf = "" if is_shared(self.user) else self.user
         self.name_info = user_summary(self.name_buf)
         self.name_pick = -1
+        self.users = known_users()
 
     def name_key(self, ev):
         """Keys on the name screen. Returns True once a name is confirmed."""
@@ -203,7 +212,7 @@ class Viewer:
         if ev.key == pygame.K_BACKSPACE:
             self.name_buf = self.name_buf[:-1]
         elif ev.key == pygame.K_TAB:
-            users = known_users()
+            users = self.users
             if users:
                 self.name_pick = (self.name_pick + 1) % len(users)
                 self.name_buf = users[self.name_pick]
@@ -243,17 +252,10 @@ class Viewer:
                 self.kb_target = min(1.0, self.kb_target + KB_RATE * dt)
             if keys[pygame.K_DOWN]:
                 self.kb_target = max(0.0, self.kb_target - KB_RATE * dt)
-        elif self.connected and now - self.last_row_t >= 1.0:          # the classifier runs once a second
+        elif self.connected and now - self.last_row_t >= 1.0 and not self.busy:     # the models run once a second
             self.last_row_t = now
-            row = extract_row(self.s, now)
-            if row:
-                self.artifact = bool(row["artifact"])
-                self.models["svm"].update(row)          # every model keeps running, so a switch is instant
-                self.models["nocal"].update(row)
-                if self.link is not None:
-                    self.link.submit(self.s, now, self.artifact)
-                    for k in pretrained.KEYS:
-                        self.models[k].poll()
+            self.busy = True
+            threading.Thread(target=self.classify, args=(now,), daemon=True).start()
 
         # drone: damped spring toward the focus value
         acc = SPRING_K * (self.target - self.alt) - SPRING_D * self.vel
@@ -277,6 +279,23 @@ class Viewer:
             self.zone_t[lvl] += dt
             if lvl != self.level:
                 self.level, self.level_t0 = lvl, self.vt
+
+    def classify(self, now):
+        """One step of every model. On its own thread: it takes 10 to 30 ms, which on the drawing thread was a
+        frame dropped every second. The drawing only reads what this leaves behind (clf.p, clf.level, artifact)."""
+        try:
+            with self.lock:
+                row = extract_row(self.s, now)
+                if row:
+                    self.artifact = bool(row["artifact"])
+                    self.models["svm"].update(row)      # every model keeps running, so a switch is instant
+                    self.models["nocal"].update(row)
+                    if self.link is not None:
+                        self.link.submit(self.s, now, self.artifact)
+                        for k in pretrained.KEYS:
+                            self.models[k].poll()
+        finally:
+            self.busy = False
 
     def summary(self):
         tot = sum(self.zone_t)
@@ -306,14 +325,17 @@ class Art:
     def _ridge(span, height, colour, seed):
         rnd = random.Random(seed)
         waves = [(k, rnd.uniform(0.3, 1.0), rnd.uniform(0, 6.3)) for k in (2, 3, 5, 9, 14)]
-        surf = pygame.Surface((span, height), pygame.SRCALPHA)
-        pts = [(0, height)]
+        # drawn at twice the size and reduced, so the skyline has soft edges; the empty part carries the ridge's
+        # own colour (fully see-through), or the reduction would mix black into the edge
+        surf = pygame.Surface((span * 2, height * 2), pygame.SRCALPHA)
+        surf.fill((*colour, 0))
+        pts = [(0, height * 2)]
         for x in range(0, span + 1, 6):
             h = sum(a * math.sin(2 * math.pi * k * x / span + ph) for k, a, ph in waves)
-            pts.append((x, height * (0.45 - 0.13 * h)))
-        pts.append((span, height))
+            pts.append((x * 2, height * 2 * (0.45 - 0.13 * h)))
+        pts.append((span * 2, height * 2))
         pygame.draw.polygon(surf, colour, pts)
-        return surf
+        return pygame.transform.smoothscale(surf, (span, height))
 
     def text(self, surf, s, font, colour, center=None, topleft=None, midright=None, midleft=None):
         img = font.render(s, True, colour)
@@ -370,10 +392,29 @@ def draw_trail(screen, art, g):
         shade.fill((30, 39, 46, 150))                   # readable over a passing cloud
         screen.blit(shade, pill)
         screen.blit(img, img.get_rect(center=pill.center))
-    pts = [(DRONE_X - (g.vt - t) * TRAIL_PX, alt_y(a), a) for t, a in g.trail]
-    for (x0, y0, a0), (x1, y1, _) in zip(pts, pts[1:]):
-        if x0 > PANEL_W:
-            pygame.draw.line(screen, ZONE[level_index(a0)], (x0, y0), (x1, y1), 4)
+    # The line is a ribbon: its two edges run TRAIL_W / 2 to either side of the path, the room between them is
+    # filled, and the edges are then drawn soft. Drawn as separate thick segments (as it was) the line has
+    # stepped edges and a notch at every bend, and it moves in whole pixels; the ribbon follows the exact path.
+    pts = [(DRONE_X - (g.vt - t) * TRAIL_PX, alt_y(a), level_index(a)) for t, a in g.trail]
+    pts = [p for p in pts if p[0] > PANEL_W - 8]
+    if len(pts) < 2:
+        return
+    left, right = [], []
+    for i, (x, y, _) in enumerate(pts):
+        (xa, ya, _), (xb, yb, _) = pts[max(i - 1, 0)], pts[min(i + 1, len(pts) - 1)]
+        dx, dy = xb - xa, yb - ya                       # the path's direction here, from its two neighbours
+        n = math.hypot(dx, dy) * 2 / TRAIL_W or 1.0
+        left.append((x - dy / n, y + dx / n))
+        right.append((x + dy / n, y - dx / n))
+    i = 0
+    while i < len(pts) - 1:                             # one piece for each stretch at the same level
+        j = i + 1
+        while j < len(pts) - 1 and pts[j][2] == pts[i][2]:
+            j += 1
+        outline = left[i:j + 1] + right[i:j + 1][::-1]
+        pygame.draw.polygon(screen, ZONE[pts[i][2]], outline)
+        pygame.draw.aalines(screen, ZONE[pts[i][2]], True, outline)
+        i = j
 
 
 def draw_drone(screen, g, now):
@@ -405,7 +446,7 @@ def draw_drone(screen, g, now):
     tilt = -7 - max(-6, min(6, g.vel * 18)) + math.sin(now * 2.1) * 1.2
     if on_ground:
         tilt = 0
-    img = pygame.transform.rotate(surf, tilt)
+    img = pygame.transform.rotozoom(surf, tilt, 1.0)       # turned with soft edges (rotate() leaves steps)
     bob = 0 if on_ground else math.sin(now * 3.0) * 2
     screen.blit(img, img.get_rect(center=(DRONE_X, int(y + bob))))
     if g.vel > 0.08:                                                    # downwash while climbing
@@ -503,7 +544,7 @@ def draw_overlay(screen, art, g):
         lines.append(("model:   " + "   ".join(f"[ {MODEL_NAMES[k]} ]" if k == g.name_model else MODEL_NAMES[k]
                                                  for k in MODELS), art.f_small, WHITE))
         lines.append((NAME_NOTES[g.name_model], art.f_small, DIM))
-        users = known_users()
+        users = g.users
         lines.append(("", art.f_small, WHITE))
         lines.append((("known: " + "  ".join(users[:6]) + "   (Tab)") if users else "no saved users yet", art.f_small, DIM))
         lines.append(("type a name, then ENTER  (empty = 'user', everyone's shared data)", art.f_small, DIM))
@@ -542,23 +583,23 @@ def draw(screen, art, g, now):
 # ---------------------------------------------------------------- main
 def main():
     pygame.init()
-    screen = pygame.display.set_mode((W, H))
     caption = "XM20 focus drone" + ("  (simulation)" if SIM else "")
-    pygame.display.set_caption(caption)
+    win = GameWindow(pygame, W, H, caption)             # resizable; the picture itself stays W x H
+    screen = win.surface
     clock = pygame.time.Clock()
     art = Art()
     stream = XM20Stream(sim=SIM).start()            # connects while the name is typed
     g = Viewer(stream, ARG_USER or current_user() or SHARED, ask_name=not ARG_USER)
 
     def announce():
-        pygame.display.set_caption(f"{caption}  -  {g.user}  -  {MODEL_NAMES[g.model_key]}")
+        win.set_caption(f"{caption}  -  {g.user}  -  {MODEL_NAMES[g.model_key]}")
         print(g.model_line() or g.clf.describe()[0])
 
     if ARG_USER:
         announce()
     running = True
     while running:
-        dt = min(clock.tick(60) / 1000.0, 0.05)
+        dt = min(clock.tick(win.fps) / 1000.0, 0.05)
         now = time.time()
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
@@ -587,7 +628,8 @@ def main():
             stream.sim_state = "focus" if keys[pygame.K_SPACE] else "relax"
         g.update(dt, now, keys)
         draw(screen, art, g, now)
-        pygame.display.flip()
+        win.flip()
+    win.close()                           # the window goes at once: letting go of the band can take a few seconds
     stream.stop()
     if g.link is not None:
         g.link.close()

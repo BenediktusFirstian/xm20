@@ -256,7 +256,7 @@ class CommandLines(unittest.TestCase):
     def test_apps_and_tools_are_separate(self):
         from xm20 import cli
         self.assertEqual(set(cli.APPS), {"viewer", "collect", "collect1", "focus", "drone", "adapt", "flappy",
-                                         "breathe", "nap", "nap_viewer"})
+                                         "breathe", "nap", "nap_viewer", "switch", "hub"})
         self.assertEqual(set(cli.TOOLS), {"train", "report", "models", "relabel", "scan", "napscore",
                                           "ezscore-setup", "pretrained-setup", "pretrained-train"})
 

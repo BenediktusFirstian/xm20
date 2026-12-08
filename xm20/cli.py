@@ -23,9 +23,12 @@ The apps (xm20.py). Three ways to run them, all the same:
   python xm20.py nap --show           look at the saved naps without recording (no band needed)
   python xm20.py nap_viewer           just the live view: the signal and the ezscore-f sleep scorer's reading,
                                       with no ticks and no alarm; nothing is saved
+  python xm20.py switch               hands-free: hold a jaw clench about a second to press Ctrl+Tab (--keys alt+tab ...)
+  python xm20.py hub                  share the band with several apps at once: start it first, leave it open
   python xm20.py --version            print the toolkit's version
 
-Every app that uses the band accepts --sim (fake data, no band needed). Only one app can hold the band at a time.
+Every app that uses the band accepts --sim (fake data, no band needed). Only one app can hold the band at a time,
+unless the hub is running: then every app reads the band through it.
 No address is needed: the band that streamed last is saved and connects by itself; run the viewer to connect a
 new one or to switch (N).
 
@@ -61,6 +64,8 @@ APPS = {
     "breathe": ("xm20.apps.breathe", "main", None),
     "nap": ("xm20.apps.nap", "main", None),
     "nap_viewer": ("xm20.apps.nap_viewer", "main", None),
+    "switch": ("xm20.apps.switch", "main", None),
+    "hub": ("xm20.apps.hub", "main", None),
 }
 TOOLS = {
     "train": ("xm20.focus_model", "cli", ["train"]),
@@ -102,6 +107,9 @@ def run(argv, commands):
     ensure_dirs()
     module, func, fixed = commands[cmd]
     sys.argv = [f"xm20 {cmd}"] + rest          # the apps read their own flags from sys.argv when imported
+    if commands is APPS:
+        from .ui import sharp_windows
+        sharp_windows()                        # before any window opens: no blur on a screen scaled to 125%
     fn = getattr(importlib.import_module(module), func)
     return fn(fixed + rest) if fixed is not None else fn()
 

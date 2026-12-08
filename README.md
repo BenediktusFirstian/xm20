@@ -66,7 +66,17 @@ While it searches, the viewer's panel lists the saved band and every band it hea
 Once connected, the panel shows the band's address and whether it is the saved one or a new one. Every other
 app connects the same way and to the same saved band; only the viewer has the `N` key.
 
-Close each window before starting the next app. The `launchers/` folder has double-click `.bat` files for the
+Close each window before starting the next app, because the band takes one connection at a time. To run several
+apps at once (for example `focus` and `switch`), start the hub first and leave it open:
+
+```bash
+python xm20.py hub               # holds the band's connection and shares it; Ctrl+C stops it
+```
+
+Every app started while the hub runs reads the band through it, with no flag; without a hub they take the band
+themselves, as before. The hub listens on this computer only (`127.0.0.1`, port 47820, or `XM20_HUB_PORT`) and
+passes the band's bytes on unchanged, so each app filters and detects as it always did. The viewer's `N`
+switches the hub's band, for every app at once. `hub --sim` shares a simulated band instead. The `launchers/` folder has double-click `.bat` files for the
 same commands, numbered in this order.
 
 `collect` is the only calibration step: there is no separate baseline. Repeat it on another day or two; every
@@ -90,6 +100,8 @@ from one letter task and labels each second by how the task was going: steady, o
 | `python xm20.py nap_viewer` | Just the live view of the nap recorder, with nothing around it: the band's signal as it comes in (its frequencies so far and the newest 30 seconds of the signal itself) and, above it, what the ezscore-f sleep scorer says about the last 30 seconds, asked again every 10 seconds and drawn as in ezscore's own figures (the chance of each stage, stacked, and the stage it picked, on one row per stage). No ticks, no alarm, no start screen, and nothing is saved. The newest 50 minutes are kept on screen. The scorer takes about a minute to load and its reading is unchecked on this band; without it the signal is shown alone. `Esc` closes. See "Nap recorder" below. |
 | `python xm20.py focus` | Live focus level with timeline and per-level time. Asks for your name first (`--user NAME` skips it). A second estimate, "no calibration" (`xm20/rawfocus.py`: a fixed formula on the live features, read against this session's own running average, no model), runs beside it as a blue line for comparison, with how often the two agree; `N` hides it. Two more run beside it once `python tools.py pretrained-setup` has been run: SingLEM (a model trained on other people's EEG, with a classifier fitted on your own collect sessions; purple line, `S`) and BrainFlow's ready-made mindfulness score (pink line, `B`), each with its reading, level and agreement (`xm20/pretrained.py`). Logs every estimate to `data/focus_log/<name>/<date>.csv`. `--report [YYYY-MM-DD]` prints an hourly summary. |
 | `python xm20.py flappy` | Flappy Bird controlled by jaw clenches. `+`/`-` sensitivity, `B` blink-flap, `R` restart, `Esc` quit. |
+| `python xm20.py switch` | Hands-free switching: hold a jaw clench for about a second (0.8 to 2.5 s) and let go, and Ctrl+Tab is pressed in the window you are working in. Shorter clenches (chewing, talking) and longer ones (yawns) do nothing, and nothing fires again for 1.5 s. A small window stays on top in the corner without ever taking the keyboard: the clench strength, how long the clench has been held (green = long enough), the last result, **Pause**, `-` / `+` sensitivity (remembered) and **Quit**. Every clench of 0.3 s or more goes to `data/switch_log.csv`, switched or not and why, for tuning. Options: `--keys alt+tab` (any combination: `ctrl+pagedown`, `win+tab`, `ctrl+shift+tab`, ...), `--at-hold` (switch once the clench is long enough instead of on letting go: quicker, but a yawn switches too), `--min 0.8 --max 2.5`, `--dry-run` (show and log, press nothing), `--sim` (simulated long clenches; keys are never pressed). Run `hub` first to use it beside another app. Windows does not let it press keys in programs running as administrator. |
+| `python xm20.py hub` | Shares the band with several apps at once; see "Connecting a band". Prints the band's state and how many apps are reading every 5 s. `--sim` shares a simulated band. |
 | `python xm20.py drone` | Focus Drone, a viewer: the drone flies on by itself and its height follows your live focus, with the last minute drawn as a trail behind it. `M` (or Up / Down on the name screen, or `--model svm|nocal|singlem|brainflow`) picks the model that flies it: your focus model, no calibration, SingLEM or BrainFlow. `U` change person, `K` keyboard demo, `P` pause. |
 | `python xm20.py adapt` | Adaptive focus environment: reacts only to sustained focus changes (60 s smoothing, hysteresis, 3 min dwell, 10 min cooldown, max 3 changes/hour). On sustained low focus the **screen warms** from 6500 K to 4500 K over 90 s (Windows gamma ramp, never below 3400 K) and the **sound** crossfades over 20 s from brown noise at 0.20 to pink noise at 0.25 (or a WAV in `sounds/`); recovery undoes both. Only the app's own volume, capped at 0.5. A small window shows the state with **Pause** (hold the room as it is) and **Quit**. Screen colours and sound are restored on Quit, Ctrl+C, closing the console, or a crash; after a hard kill the next start, or `--reset-screen`, restores them. Warns if Night Light or f.lux is on. Logged to `data/adapt.db`. `--user NAME`, `--sim`, `--seconds N`, `--no-sound`, `--no-screen`, `--no-window`, `--dry-run` (touch nothing), `--demo [FADE_S]` shows both environments in about 35 s, `--simulate-score [scenario]` runs scripted scenarios instantly. Tests: `python -m unittest discover tests`. |
 
@@ -477,7 +489,11 @@ also runs without the band with `--sim`, which is the quickest way to see a chan
 
 ## Troubleshooting
 
-- **Not connected**: band off, XNeuro still connected on the phone, or another XM20 app still open.
+- **Not connected**: band off, XNeuro still connected on the phone, or another XM20 app still open (start
+  `python xm20.py hub` first to run two apps at once).
+- **The switch does nothing**: watch its lower bar. Blue that never turns green means the clench is let go too
+  early; orange means it was held too long. A top bar that never reaches the white line needs a lower
+  sensitivity (`-`). Keys are not pressed in `--dry-run`, `--sim`, or into programs running as administrator.
 - **Bluetooth error**: the computer's Bluetooth is switched off. Switch it on; the apps retry by themselves.
 - **The wrong band connects**: the saved band is in range. Open the viewer and press `N` to switch to the other one.
 - **Off skin**: slide the band below the hairline, press for a few seconds, a damp forehead helps.

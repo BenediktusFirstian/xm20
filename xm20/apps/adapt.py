@@ -701,7 +701,8 @@ def run_window(session):
     Returns False if Tk is not available (the caller then runs in the terminal only)."""
     try:
         import tkinter as tk
-        from xm20.ui import BG, FG, DIM, PANEL, FONT
+        from xm20.ui import BG, FG, DIM, PANEL, FONT, sharp_windows
+        sharp_windows()
         root = tk.Tk()
     except Exception as e:
         print(f"  (no window: {e}; running in the terminal)")

@@ -32,9 +32,9 @@ import time
 import tkinter as tk
 
 from xm20 import nap, sleepscore
-from xm20.apps.nap import LIVE_DRAW_S, LIVE_SCORE_S, SignalView, reading_text
-from xm20.stream import XM20Stream
-from xm20.ui import BG, DIM, FONT, connection_status
+from xm20.apps.nap import FRAME_MS, LIVE_DRAW_S, LIVE_SCORE_S, SCROLL_LEAD_S, VIEW_S, SignalView, reading_text
+from xm20.stream import FS, XM20Stream
+from xm20.ui import BG, DIM, FONT, connection_status, fine_timer, fit_window, sharp_windows
 
 SIM = "--sim" in sys.argv
 KEEP_S = sleepscore.LIVE_EPOCHS * nap.EPOCH_S      # the scorer never looks further back than this
@@ -52,14 +52,17 @@ def newest(raw_t, raw_v, keep_s=KEEP_S, slack_s=TRIM_S):
 
 class NapViewer(tk.Tk):
     def __init__(self):
+        sharp_windows()
+        fine_timer()
         super().__init__()
         self.title("XM20 nap viewer" + (" (simulation)" if SIM else ""))
-        self.geometry("900x700")
+        fit_window(self, 900, 700, 720, 520)
         self.configure(bg=BG)
         self.lock = threading.Lock()              # the Bluetooth thread adds samples while the window trims them
         self.raw_t, self.raw_v = array.array("d"), array.array("h")
         self.readings = []                        # ezscore-f's readings: [time, stage, six chances]
         self.next_draw = self.next_score = 0.0
+        self.drawn = 0                            # how many readings the graphs showed when last drawn
         self.scorer = sleepscore.LiveScorer()
         self.stream = XM20Stream(sim=SIM)
         self.stream.on_raw_cb = self.on_raw
@@ -72,9 +75,9 @@ class NapViewer(tk.Tk):
         self.view.HELP = "Picture: red = much of that frequency then, blue = little.      Above it: the stages as ezscore-f read them."
         self.view.readout.config(text=self.view.HELP)
         self.view.set_live(True)
-        self.view.pack()
         tk.Label(self, text="Nothing is saved.  To record a nap:  python xm20.py nap        Esc closes", bg=BG, fg=DIM,
                  font=(FONT, 11)).pack(side="bottom", pady=(0, 12))
+        self.view.pack(fill="both", expand=True)
         self.bind("<Escape>", lambda e: self.close())
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.loop()
@@ -105,12 +108,24 @@ class NapViewer(tk.Tk):
         self.readings += [[round(t, 1), stage, *chances] for t, stage, chances in self.scorer.take()]
         started = self.raw_t[0] if len(self.raw_t) else now
         self.view.set_reading(*reading_text(self.scorer, self.readings, now, started))
-        if now >= self.next_draw:
-            self.draw(now)
+        if now >= self.next_draw or len(self.readings) != self.drawn:
+            self.draw(now)                                       # everything: a quarter of a second
+            self.drawn = len(self.readings)
             self.next_draw = time.time() + LIVE_DRAW_S           # counted from the end of the drawing
-        self.after(40, self.loop)
+        else:                                                    # only the signal, which scrolls
+            with self.lock:
+                n = min(len(self.raw_t), len(self.raw_v))
+                first = max(0, n - int((VIEW_S + SCROLL_LEAD_S) * FS))
+                raw_t, raw_v = self.raw_t[first:n], self.raw_v[first:n]
+            self.view.scroll(now, raw_t, raw_v)
+        self.after(max(1, FRAME_MS - int((time.time() - now) * 1000)), self.loop)
 
     def close(self):
+        try:
+            self.withdraw()                       # gone from the screen at once; letting go of the band takes a moment
+            self.update_idletasks()
+        except tk.TclError:
+            pass
         self.scorer.close()
         self.stream.stop()
         self.destroy()

@@ -12,6 +12,8 @@ xm20_stream.py - shared live connection to the XM20 (XMind20) EEG headband.
     s.events                    # queue of ("clench"|"blink", time, strength)
     s.clench_level              # 0..1.5 live meter (1.0 = trigger threshold)
     s.status                    # "connecting" / "streaming" / "reconnecting" / "sim"
+    s.via_hub                   # True while the signal comes from the hub (xm20.py hub), not straight from the band
+    s.on_chunk_cb               # optional f(t, clench_ratio, blink_ratio) for every 125 ms chunk (the clench switch)
     s.stop()
 
 Detection (single forehead channel, heuristic):
@@ -28,9 +30,20 @@ Weak contact (2026-11-16)
     * every sample goes through three narrow notch filters before anything else sees it (s.raw, the blink and
       clench detector, every feature). On a good contact they remove about 2% of the signal.
     * contact is judged from the signal itself (contact(), below) and the band's poorSignal is only logged.
+
+The hub (2026-12-08)
+  The band takes one Bluetooth connection, so two apps cannot both read it. `python xm20.py hub` holds that
+  connection and passes the band's bytes on to every app on this computer over a local socket (127.0.0.1 only).
+  Every stream looks for a hub first and takes the band itself only when none is running, so the apps need no
+  change and no flag. Through the hub each app still filters and detects for itself; the hub only copies bytes.
+  Frames on the socket: one kind byte, two length bytes (big-endian), the payload.
+    B  hub -> app   the band's ThinkGear bytes, unchanged
+    I  hub -> app   JSON: the hub's status, band, saved band sought, bands in range, device info (every second)
+    C  app -> hub   a command: "switch" (the viewer's N)
 """
 import asyncio
 import collections
+import json
 import math
 import os
 import queue
@@ -62,6 +75,9 @@ CONTACT_S = 3.0
 OFF_AMP = 150.0             # median 125 ms amplitude above this for CONTACT_S: no skin contact, only noise
 FLAT_AMP = 0.5              # ... below this: a dead line
 WEAK_HUM = 30.0             # hum above this: the contact is weak (the signal is used, but it is noisier)
+HUB_HOST = "127.0.0.1"      # the hub listens on this computer only
+HUB_PORT = int(os.environ.get("XM20_HUB_PORT", "47820"))
+HUB_SILENT_S = 5.0          # an app leaves a hub that has sent nothing at all (not even its status) for this long
 
 
 def notch_frequencies(mains=MAINS_HZ, fs=None):
@@ -124,6 +140,37 @@ def pick_band(seen, known=None, only=False):
         if pool:
             return max(pool, key=lambda a: seen[a][0])
     return None
+
+
+def hub_frame(kind: bytes, payload: bytes = b"") -> bytes:
+    """One frame on the hub's socket (see the module notes). Payloads over 65535 bytes go as several frames."""
+    out = bytearray()
+    for i in range(0, max(len(payload), 1), 0xFFFF):
+        part = payload[i:i + 0xFFFF]
+        out += kind + len(part).to_bytes(2, "big") + part
+    return bytes(out)
+
+
+def thinkgear_packet(payload: bytes) -> bytes:
+    """AA AA LEN payload CHK, as the band sends it."""
+    return b"\xaa\xaa" + bytes([len(payload)]) + payload + bytes([(~sum(payload)) & 0xFF])
+
+
+def encode_raw(v: int) -> bytes:
+    """One raw sample as the band sends it (the hub's simulation speaks the band's own bytes)."""
+    v = max(-32768, min(32767, int(v)))
+    return thinkgear_packet(b"\x80\x02" + v.to_bytes(2, "big", signed=True))
+
+
+def encode_esense(es: dict) -> bytes:
+    """The once-a-second values (poorSignal, attention, meditation, the 8 bands) as one ThinkGear packet."""
+    p = bytearray()
+    for code, name in ((0x02, "poorSignal"), (0x04, "attention"), (0x05, "meditation")):
+        if name in es:
+            p += bytes([code, max(0, min(255, int(es[name])))])
+    if all(nm in es for nm in BANDS):
+        p += b"\x83\x18" + b"".join(max(0, min(0xFFFFFF, int(es[nm]))).to_bytes(3, "big") for nm in BANDS)
+    return thinkgear_packet(bytes(p))
 
 
 class Notch:
@@ -207,10 +254,15 @@ class ThinkGear:
 
 
 class XM20Stream:
-    def __init__(self, sim: bool = False, address: str | None = None, sensitivity: float = 1.0):
+    def __init__(self, sim: bool = False, address: str | None = None, sensitivity: float = 1.0,
+                 use_hub: bool = True):
         self.sim = sim
         self.sim_state = "relax"    # simulation only: "relax" or "focus" changes the fake signal
         self.sim_clench_every = (10.0, 20.0)   # simulation only: seconds between fake clenches (Flappy wants more)
+        self.sim_long_share = 0.0   # simulation only: share of fake clenches held 1.0-1.8 s instead of 0.5 s
+        self.use_hub = use_hub      # look for a running hub before taking the band (the hub itself says False)
+        self.via_hub = False
+        self._hub_band = None
         self.address = address      # None: the remembered band, else the nearest one. An address: that band only
         self.sensitivity = sensitivity
         self.raw = collections.deque(maxlen=FS * 60)       # hum filtered out
@@ -242,6 +294,8 @@ class XM20Stream:
         self._thread = None
         self.on_raw_cb = None       # optional extra callbacks
         self.on_esense_cb = None
+        self.on_bytes_cb = None     # the band's bytes as they arrive over Bluetooth (the hub passes them on)
+        self.on_chunk_cb = None     # f(t, clench_ratio, blink_ratio) for every 125 ms chunk once thresholds exist
         self.device_info: dict = {}  # address / manufacturer / model / hardware / firmware once connected
         self.connected_at = None
         # which band (see BAND_FILE): what the apps can show while the search runs and once it is connected
@@ -266,8 +320,9 @@ class XM20Stream:
 
     def switch_band(self):
         """Forget the remembered band and connect to another band in range instead. With no other band in
-        range it comes back to this one. Nothing happens in simulation or when an address was given."""
-        if not self.sim and not self.address:
+        range it comes back to this one. Nothing happens in simulation or when an address was given.
+        Through the hub, the hub is asked to switch (for every app reading it)."""
+        if not self.sim and (not self.address or self.via_hub):
             self._switch.set()
 
     def seconds_since_clench(self):
@@ -370,6 +425,8 @@ class XM20Stream:
         lf_ratio = lf / max(lf_base * 4.0 * k, 80 * k)
         self.clench_level = min(hf_ratio, 1.5)
         self.blink_level = min(lf_ratio, 1.5)
+        if self.on_chunk_cb:
+            self.on_chunk_cb(t, hf_ratio, lf_ratio)
         if hf_ratio >= 1.0:
             if not self.clench_times or t - self.clench_times[-1] > 0.1:
                 self.clench_times.append(t)
@@ -447,10 +504,68 @@ class XM20Stream:
         self._notches = [Notch(f) for f in notch_frequencies()]
         self.latest = {}
 
+    async def _try_hub(self):
+        """Read the band through a running hub instead of over Bluetooth. False at once when no hub is listening;
+        otherwise runs until the hub goes away (or stop()) and returns True."""
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(HUB_HOST, HUB_PORT), 1.0)
+        except (OSError, asyncio.TimeoutError):
+            return False
+        tg = ThinkGear(self._on_raw, self._on_esense)
+        self.via_hub, self.status, self._hub_band = True, "connecting", None
+        heard = time.monotonic()
+        try:
+            while not self._stop.is_set():
+                if self._switch.is_set():                   # the viewer's N: the hub switches, for every app
+                    self._switch.clear()
+                    writer.write(hub_frame(b"C", b"switch"))
+                    await writer.drain()
+                try:
+                    head = await asyncio.wait_for(reader.readexactly(3), 0.25)
+                except asyncio.TimeoutError:
+                    if time.monotonic() - heard > HUB_SILENT_S:
+                        break
+                    continue
+                n = int.from_bytes(head[1:3], "big")
+                payload = await asyncio.wait_for(reader.readexactly(n), HUB_SILENT_S) if n else b""
+                heard = time.monotonic()
+                if head[:1] == b"B":
+                    tg.feed(payload)
+                elif head[:1] == b"I":
+                    self._hub_info(json.loads(payload.decode("utf-8")))
+        except (OSError, EOFError, ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+            pass                                            # the hub went away: look again, then the band itself
+        finally:
+            self.via_hub = False
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:  # noqa: BLE001 - closing a socket the hub already closed
+                pass
+        if not self._stop.is_set():
+            self.status = "reconnecting"
+        return True
+
+    def _hub_info(self, info):
+        """The hub's own state, shown by the apps as if this stream held the band."""
+        st = info.get("status", "")
+        band = info.get("band")
+        if self._hub_band and band and band != self._hub_band:
+            self._clear_signal()                            # the hub switched bands: start from the new one's signal
+        self._hub_band = band or self._hub_band
+        self.status = "streaming" if st == "sim" else st
+        self.band, self.band_new, self.seeking = band, bool(info.get("band_new")), info.get("seeking")
+        self.in_range = {a: (int(r), bool(nm)) for a, r, nm in info.get("in_range", [])}
+        self.device_info = dict(info.get("device_info") or {})
+        if self.status == "streaming" and self.connected_at is None:
+            self.connected_at = time.time()
+
     async def _run_ble(self):
         from bleak import BleakClient
         tg = ThinkGear(self._on_raw, self._on_esense)
         while not self._stop.is_set():
+            if self.use_hub and await self._try_hub():
+                continue
             try:
                 if self._switch.is_set():                   # asked for another band while none was connected
                     self._switch.clear()
@@ -480,7 +595,12 @@ class XM20Stream:
                         self.device_info[label] = val.decode(errors="replace").strip("\x00 ")
                     except Exception:
                         pass
-                await client.start_notify(NUS_TX, lambda _, d: tg.feed(bytes(d)))
+                def on_notify(_, d):
+                    d = bytes(d)
+                    if self.on_bytes_cb:
+                        self.on_bytes_cb(d)
+                    tg.feed(d)
+                await client.start_notify(NUS_TX, on_notify)
                 self.status = "streaming"
                 self.connected_at = time.time()
                 last = self.samples
@@ -522,7 +642,7 @@ class XM20Stream:
         self.connected_at = time.time()
         t0 = time.time()
         n = 0
-        next_blink, next_clench = 3.0, 6.0
+        next_blink, next_clench, clench_len = 3.0, 6.0, 0.5
         att, med = 50.0, 50.0
         last_es = 0
         while not self._stop.is_set():
@@ -539,10 +659,11 @@ class XM20Stream:
                     v += 450 * math.sin(math.pi * (x - next_blink) / 0.3)
                 elif x >= next_blink + 0.3:
                     next_blink = x + random.uniform(3, 8)
-                if next_clench <= x < next_clench + 0.5:
+                if next_clench <= x < next_clench + clench_len:
                     v += random.gauss(0, 350)
-                elif x >= next_clench + 0.5:
+                elif x >= next_clench + clench_len:
                     next_clench = x + random.uniform(*self.sim_clench_every)
+                    clench_len = random.uniform(1.0, 1.8) if random.random() < self.sim_long_share else 0.5
                 self._on_raw(ts, int(v))
                 n += 1
             if now - last_es >= 1.0:

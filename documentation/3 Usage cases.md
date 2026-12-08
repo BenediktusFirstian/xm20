@@ -99,9 +99,11 @@ from that day on into usable data.
 ## Hands-free control by jaw clench
 
 A jaw clench is a burst of muscle activity 10 to 20 times the quiet level, so it is detected far more reliably than
-any brain state. `flappy` uses it. A long-clench tab switch (a deliberate clench of about 1 to 2.5 seconds sends
-Ctrl+Tab) was planned on 2026-11-10 and is not built. Its one technical blocker is that the band accepts a single
-connection, so a second app needs a small local hub that shares the stream.
+any brain state. `flappy` uses it, and so does `switch` (built 2026-12-08): a deliberate clench held 0.8 to 2.5
+seconds presses Ctrl+Tab, while shorter and longer ones are ignored. Because the band accepts a single connection,
+`hub` holds it and shares the stream with every app, so the switch can run beside focus or adapt. Tested in
+simulation only; how often ordinary chewing or talking would switch by mistake is still to be measured on the band
+(the aim is at most once in ten minutes of work; every clench is logged for that).
 
 ## Calm: paced breathing
 
@@ -185,7 +187,7 @@ contact the EEG outcome is at luck level, so ratings and typing scores would hav
 | Undo button and a one-line reason in adapt's window | Not built |
 | Thought probes during real work | Not built |
 | Drone: freeze on artifacts, sham mode | Not built |
-| Long-clench tab switch and the local hub | Planned, not built |
+| Long-clench tab switch and the local hub | Built 2026-12-08 (`switch`, `hub`), tested in simulation; real-band tuning to do |
 
 ## What would be new
 
