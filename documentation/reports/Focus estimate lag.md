@@ -87,6 +87,63 @@ These are options, none of them built:
 - Recalibrating the thresholds against held-out sessions would put relax below the "focused" line, so the level could
   tell the two apart at all. This matters more than speed.
 
+## Threshold test (2026-12-21)
+
+The same six replays, with every level threshold moved together. "Focused from" is where the "focused" level begins,
+now 0.50. "Drop wait" is how long a lower level must hold before the level drops, now 6 s. Script:
+[threshold_sweep.py](../research_notes/Focus%20lag/threshold_sweep.py), output `thresholds.json`.
+
+Scored on every labelled second of the relax and focus blocks (warm-up left out):
+
+- **Relax caught:** share of relax seconds the level did not call "focused".
+- **Focus kept:** share of focus seconds it did.
+- **False drops:** times per 10 minutes of focus blocks the level fell out of "focused".
+- **Relax switches:** how many of the 16 switches to relax the level followed (below "focused" for 5 s running), and
+  the median time from the relax task's start.
+
+| Focused from | Drop wait | Relax caught | Focus kept | Balanced | False drops / 10 min | Relax switches | Median |
+|---|---|---|---|---|---|---|---|
+| 0.45 | 6 s | 31% | 91% | 61% | 2.4 | 10/16 | 5.6 s |
+| **0.50 (now)** | **6 s** | **41%** | **83%** | **62%** | **4.7** | **12/16** | **6.0 s** |
+| **0.55** | **6 s** | **59%** | **77%** | **68%** | **4.7** | **14/16** | **4.3 s** |
+| 0.60 | 6 s | 67% | 64% | 66% | 5.9 | 15/16 | 3.4 s |
+| 0.65 | 6 s | 75% | 48% | 62% | 4.7 | 15/16 | 1.9 s |
+| 0.45 | 3 s | 41% | 86% | 63% | 4.7 | 14/16 | 4.5 s |
+| 0.50 | 3 s | 56% | 78% | 67% | 7.1 | 14/16 | 1.7 s |
+| 0.55 | 3 s | 70% | 66% | 68% | 10.6 | 15/16 | 0.7 s |
+| 0.60 | 3 s | 79% | 57% | 68% | 8.3 | 16/16 | -0.6 s |
+
+(A negative median means the level had already dropped during the "Next: RELAX" screen.)
+
+**What it shows**
+
+1. **0.55 with the 6 s drop wait is the best trade for a lenient app.** It catches relax 59% of the time instead
+   of 41%, follows 14 of 16 relax switches instead of 12, and gets there faster (4.3 s instead of 6.0 s). False
+   drops during focus stay exactly where they are (4.7 per 10 minutes). The cost is that focus is kept 77% of the
+   time instead of 83%. 0.55 is the base threshold with the 0.05 leniency taken off, so this means removing that
+   leniency on the "focused" line.
+2. **A 3 s drop wait buys speed with false alarms.** It roughly doubles the false drops (7 to 11 per 10 minutes)
+   for the same balanced score, which goes against the lenient design.
+3. **Picked honestly, the gain is smaller.** When the setting is chosen on five sessions and scored on the sixth, the
+   picks were 0.55 in four of the six cases (0.60 and 0.50 in the others). The pooled held-out balanced score is 64%,
+   against 62% now. The table's 68% is the best of 12 tries on the same data, so it is optimistic.
+4. **No threshold fixes a session whose whole level has shifted.** Average probability per session:
+
+   | Session | Relax | Focus |
+   |---|---|---|
+   | 2026-11-11 16:55 | 0.47 | 0.65 |
+   | 2026-11-11 17:02 | 0.45 | 0.55 |
+   | 2026-11-12 11:05 | 0.48 | 0.59 |
+   | 2026-11-12 13:33 | 0.48 | 0.65 |
+   | 2026-11-12 15:32 | **0.63** | 0.67 |
+   | 2026-12-11 14:30 | 0.47 | 0.59 |
+
+   In five sessions relax sits near 0.47 and focus near 0.59 to 0.65, so a line at 0.55 falls between them. In the
+   2026-11-12 15:32 session, relax read 0.63, which is above any usable line. The gap between relax and focus is
+   small in every session (0.04 to 0.19), which is the real limit.
+
+Not changed in the app: `LENIENCY` in `xm20/focus_model.py` is still 0.05. Setting it to 0.0 gives the 0.55 row.
+
 ## Limits
 
 - One person (Ben), six sessions, 32 switches. The middle 80% of re-samples put the level's half-way point anywhere

@@ -47,7 +47,7 @@ with answers, and a chapter mapping it all onto the XM20 code.
 | [Forehead EEG focus literature](reports/Forehead%20EEG%20focus%20literature.md) | 2026-11-10 | The literature review: the ten closest published systems, validation leaks, artifacts, adapt's actuators, how to evaluate, and a roadmap (A, B, C) | 2, 3 |
 | [Focus and unfocus labelling methods](reports/Focus%20and%20unfocus%20labelling%20methods.md) | 2026-11-16 | How research decides when a person was focused: behaviour, asking, the EEG itself. The design behind `collect1` | 2 |
 | [Entrainment and vehicle sleep](reports/Entrainment%20and%20vehicle%20sleep.md) | 2026-11-16 | "Frequency matching", why people sleep in cars and planes, and fourteen candidate features ranked | 3 |
-| [Focus estimate lag](reports/Focus%20estimate%20lag.md) | 2026-12-16 | How many seconds the focus number and level run behind a real switch, measured by replaying Ben's sessions; the lenient level calls most relaxing "focused" | – |
+| [Focus estimate lag](reports/Focus%20estimate%20lag.md) | 2026-12-16 | How many seconds the focus number and level run behind a real switch, measured by replaying Ben's sessions; the lenient level calls most relaxing "focused"; a threshold test finds 0.55 (no leniency) the best trade | – |
 
 ### Research notes
 
@@ -59,7 +59,7 @@ abstract only, or second hand). Go here to check a claim.
 | [Forehead EEG focus literature](research_notes/Forehead%20EEG%20focus%20literature/) | `features_and_signal`, `models_labels_drift`, `closed_loop_adaptive`, `environment_interventions`, `neurofeedback_display` |
 | [Focus and unfocus labelling methods](research_notes/Focus%20and%20unfocus%20labelling%20methods/) | `behavioural_labels`, `self_report_and_real_work_labels`, `eeg_focus_scores_and_markers` |
 | [Entrainment and vehicle sleep](research_notes/Entrainment%20and%20vehicle%20sleep/) | `entrainment_evidence`, `vehicle_sleepiness`, `closed_loop_and_sleep_onset` |
-| [Focus lag](research_notes/Focus%20lag/) | `measure_lag.py` (the replay, rerun with `python measure_lag.py <repo folder>`), `lag.json` (its output) |
+| [Focus lag](research_notes/Focus%20lag/) | `measure_lag.py` (the replay, rerun with `python measure_lag.py <repo folder>`), `lag.json` (its output), `threshold_sweep.py` and `thresholds.json` (the threshold test) |
 
 ### Device
 

@@ -1,0 +1,217 @@
+{
+ "grid": [
+  {
+   "leniency": 0.1,
+   "focused_from": 0.45,
+   "down_s": 6,
+   "relax_caught": 0.308,
+   "focus_kept": 0.908,
+   "balanced": 0.608,
+   "false_drops_per_10min_focus": 2.4,
+   "unknown": 0.0,
+   "relax_switches_caught": "10/16",
+   "relax_median_s": 5.6
+  },
+  {
+   "leniency": 0.05,
+   "focused_from": 0.5,
+   "down_s": 6,
+   "relax_caught": 0.407,
+   "focus_kept": 0.827,
+   "balanced": 0.617,
+   "false_drops_per_10min_focus": 4.7,
+   "unknown": 0.0,
+   "relax_switches_caught": "12/16",
+   "relax_median_s": 6.0
+  },
+  {
+   "leniency": 0.0,
+   "focused_from": 0.55,
+   "down_s": 6,
+   "relax_caught": 0.585,
+   "focus_kept": 0.766,
+   "balanced": 0.676,
+   "false_drops_per_10min_focus": 4.7,
+   "unknown": 0.0,
+   "relax_switches_caught": "14/16",
+   "relax_median_s": 4.3
+  },
+  {
+   "leniency": -0.05,
+   "focused_from": 0.6,
+   "down_s": 6,
+   "relax_caught": 0.668,
+   "focus_kept": 0.644,
+   "balanced": 0.656,
+   "false_drops_per_10min_focus": 5.9,
+   "unknown": 0.0,
+   "relax_switches_caught": "15/16",
+   "relax_median_s": 3.4
+  },
+  {
+   "leniency": -0.1,
+   "focused_from": 0.65,
+   "down_s": 6,
+   "relax_caught": 0.751,
+   "focus_kept": 0.479,
+   "balanced": 0.615,
+   "false_drops_per_10min_focus": 4.7,
+   "unknown": 0.0,
+   "relax_switches_caught": "15/16",
+   "relax_median_s": 1.9
+  },
+  {
+   "leniency": -0.15,
+   "focused_from": 0.7,
+   "down_s": 6,
+   "relax_caught": 0.808,
+   "focus_kept": 0.324,
+   "balanced": 0.566,
+   "false_drops_per_10min_focus": 2.4,
+   "unknown": 0.0,
+   "relax_switches_caught": "15/16",
+   "relax_median_s": 0.9
+  },
+  {
+   "leniency": 0.1,
+   "focused_from": 0.45,
+   "down_s": 3,
+   "relax_caught": 0.405,
+   "focus_kept": 0.855,
+   "balanced": 0.63,
+   "false_drops_per_10min_focus": 4.7,
+   "unknown": 0.0,
+   "relax_switches_caught": "14/16",
+   "relax_median_s": 4.5
+  },
+  {
+   "leniency": 0.05,
+   "focused_from": 0.5,
+   "down_s": 3,
+   "relax_caught": 0.557,
+   "focus_kept": 0.784,
+   "balanced": 0.671,
+   "false_drops_per_10min_focus": 7.1,
+   "unknown": 0.0,
+   "relax_switches_caught": "14/16",
+   "relax_median_s": 1.7
+  },
+  {
+   "leniency": 0.0,
+   "focused_from": 0.55,
+   "down_s": 3,
+   "relax_caught": 0.696,
+   "focus_kept": 0.658,
+   "balanced": 0.677,
+   "false_drops_per_10min_focus": 10.6,
+   "unknown": 0.0,
+   "relax_switches_caught": "15/16",
+   "relax_median_s": 0.7
+  },
+  {
+   "leniency": -0.05,
+   "focused_from": 0.6,
+   "down_s": 3,
+   "relax_caught": 0.789,
+   "focus_kept": 0.568,
+   "balanced": 0.678,
+   "false_drops_per_10min_focus": 8.3,
+   "unknown": 0.0,
+   "relax_switches_caught": "16/16",
+   "relax_median_s": -0.6
+  },
+  {
+   "leniency": -0.1,
+   "focused_from": 0.65,
+   "down_s": 3,
+   "relax_caught": 0.842,
+   "focus_kept": 0.379,
+   "balanced": 0.611,
+   "false_drops_per_10min_focus": 7.1,
+   "unknown": 0.0,
+   "relax_switches_caught": "16/16",
+   "relax_median_s": -1.3
+  },
+  {
+   "leniency": -0.15,
+   "focused_from": 0.7,
+   "down_s": 3,
+   "relax_caught": 0.915,
+   "focus_kept": 0.295,
+   "balanced": 0.605,
+   "false_drops_per_10min_focus": 3.5,
+   "unknown": 0.0,
+   "relax_switches_caught": "16/16",
+   "relax_median_s": -1.9
+  }
+ ],
+ "honest": {
+  "picks": [
+   {
+    "session": "20261111_165534",
+    "leniency": -0.05,
+    "down_s": 3
+   },
+   {
+    "session": "20261111_170235",
+    "leniency": 0.0,
+    "down_s": 3
+   },
+   {
+    "session": "20261112_110523",
+    "leniency": 0.0,
+    "down_s": 3
+   },
+   {
+    "session": "20261112_133330",
+    "leniency": 0.0,
+    "down_s": 6
+   },
+   {
+    "session": "20261112_153221",
+    "leniency": 0.0,
+    "down_s": 3
+   },
+   {
+    "session": "20261211_143027",
+    "leniency": 0.05,
+    "down_s": 3
+   }
+  ],
+  "relax_caught": 0.644,
+  "focus_kept": 0.627,
+  "balanced": 0.635
+ },
+ "per_session_p": [
+  {
+   "session": "20261111_165534",
+   "relax_p": 0.466,
+   "focus_p": 0.653
+  },
+  {
+   "session": "20261111_170235",
+   "relax_p": 0.453,
+   "focus_p": 0.55
+  },
+  {
+   "session": "20261112_110523",
+   "relax_p": 0.484,
+   "focus_p": 0.59
+  },
+  {
+   "session": "20261112_133330",
+   "relax_p": 0.479,
+   "focus_p": 0.654
+  },
+  {
+   "session": "20261112_153221",
+   "relax_p": 0.63,
+   "focus_p": 0.672
+  },
+  {
+   "session": "20261211_143027",
+   "relax_p": 0.472,
+   "focus_p": 0.59
+  }
+ ]
+}
