@@ -25,6 +25,18 @@
    "relax_median_s": 6.0
   },
   {
+   "leniency": 0.025,
+   "focused_from": 0.525,
+   "down_s": 6,
+   "relax_caught": 0.5,
+   "focus_kept": 0.792,
+   "balanced": 0.646,
+   "false_drops_per_10min_focus": 4.7,
+   "unknown": 0.0,
+   "relax_switches_caught": "13/16",
+   "relax_median_s": 5.7
+  },
+  {
    "leniency": 0.0,
    "focused_from": 0.55,
    "down_s": 6,
@@ -97,6 +109,18 @@
    "relax_median_s": 1.7
   },
   {
+   "leniency": 0.025,
+   "focused_from": 0.525,
+   "down_s": 3,
+   "relax_caught": 0.664,
+   "focus_kept": 0.739,
+   "balanced": 0.701,
+   "false_drops_per_10min_focus": 9.4,
+   "unknown": 0.0,
+   "relax_switches_caught": "15/16",
+   "relax_median_s": 0.7
+  },
+  {
    "leniency": 0.0,
    "focused_from": 0.55,
    "down_s": 3,
@@ -149,38 +173,38 @@
   "picks": [
    {
     "session": "20261111_165534",
-    "leniency": -0.05,
+    "leniency": 0.025,
     "down_s": 3
    },
    {
     "session": "20261111_170235",
-    "leniency": 0.0,
+    "leniency": 0.025,
     "down_s": 3
    },
    {
     "session": "20261112_110523",
-    "leniency": 0.0,
+    "leniency": 0.025,
     "down_s": 3
    },
    {
     "session": "20261112_133330",
-    "leniency": 0.0,
-    "down_s": 6
+    "leniency": 0.025,
+    "down_s": 3
    },
    {
     "session": "20261112_153221",
-    "leniency": 0.0,
+    "leniency": 0.025,
     "down_s": 3
    },
    {
     "session": "20261211_143027",
-    "leniency": 0.05,
+    "leniency": 0.025,
     "down_s": 3
    }
   ],
-  "relax_caught": 0.644,
-  "focus_kept": 0.627,
-  "balanced": 0.635
+  "relax_caught": 0.664,
+  "focus_kept": 0.739,
+  "balanced": 0.701
  },
  "per_session_p": [
   {

@@ -104,12 +104,14 @@ Scored on every labelled second of the relax and focus blocks (warm-up left out)
 | Focused from | Drop wait | Relax caught | Focus kept | Balanced | False drops / 10 min | Relax switches | Median |
 |---|---|---|---|---|---|---|---|
 | 0.45 | 6 s | 31% | 91% | 61% | 2.4 | 10/16 | 5.6 s |
-| **0.50 (now)** | **6 s** | **41%** | **83%** | **62%** | **4.7** | **12/16** | **6.0 s** |
+| 0.50 (until 2026-12-21) | 6 s | 41% | 83% | 62% | 4.7 | 12/16 | 6.0 s |
+| **0.525 (now)** | **6 s** | **50%** | **79%** | **65%** | **4.7** | **13/16** | **5.7 s** |
 | **0.55** | **6 s** | **59%** | **77%** | **68%** | **4.7** | **14/16** | **4.3 s** |
 | 0.60 | 6 s | 67% | 64% | 66% | 5.9 | 15/16 | 3.4 s |
 | 0.65 | 6 s | 75% | 48% | 62% | 4.7 | 15/16 | 1.9 s |
 | 0.45 | 3 s | 41% | 86% | 63% | 4.7 | 14/16 | 4.5 s |
 | 0.50 | 3 s | 56% | 78% | 67% | 7.1 | 14/16 | 1.7 s |
+| 0.525 | 3 s | 66% | 74% | 70% | 9.4 | 15/16 | 0.7 s |
 | 0.55 | 3 s | 70% | 66% | 68% | 10.6 | 15/16 | 0.7 s |
 | 0.60 | 3 s | 79% | 57% | 68% | 8.3 | 16/16 | -0.6 s |
 
@@ -124,9 +126,10 @@ Scored on every labelled second of the relax and focus blocks (warm-up left out)
    leniency on the "focused" line.
 2. **A 3 s drop wait buys speed with false alarms.** It roughly doubles the false drops (7 to 11 per 10 minutes)
    for the same balanced score, which goes against the lenient design.
-3. **Picked honestly, the gain is smaller.** When the setting is chosen on five sessions and scored on the sixth, the
-   picks were 0.55 in four of the six cases (0.60 and 0.50 in the others). The pooled held-out balanced score is 64%,
-   against 62% now. The table's 68% is the best of 12 tries on the same data, so it is optimistic.
+3. **Picked honestly, the gain is smaller.** In the first run (without 0.525), choosing the setting on five sessions
+   and scoring it on the sixth picked 0.55 in four of the six cases (0.60 and 0.50 in the others). The pooled
+   held-out balanced score was 64%, against 62% for 0.50. The table's best rows are the best of many tries on the
+   same data, so they are optimistic.
 4. **No threshold fixes a session whose whole level has shifted.** Average probability per session:
 
    | Session | Relax | Focus |
@@ -142,7 +145,14 @@ Scored on every labelled second of the relax and focus blocks (warm-up left out)
    2026-11-12 15:32 session, relax read 0.63, which is above any usable line. The gap between relax and focus is
    small in every session (0.04 to 0.19), which is the real limit.
 
-Not changed in the app: `LENIENCY` in `xm20/focus_model.py` is still 0.05. Setting it to 0.0 gives the 0.55 row.
+**Changed in the app (2026-12-21):** the user set the "focused" line to **0.525** (`LENIENCY` 0.025 in
+`xm20/focus_model.py`, so the other lines are 0.275 and 0.775), and kept the 6 s drop wait. Compared with the old
+0.50, this catches relax half the time instead of 41%, keeps focus 79% of the time instead of 83%, and adds no false
+drops.
+
+0.525 was added to the test after the first run. With it in the set, choosing on five sessions and scoring on the
+sixth picked 0.525 with the 3 s wait in all six cases, for a held-out balanced score of 70%. That setting also gives
+9.4 false drops per 10 minutes instead of 4.7, so the shorter wait was not adopted.
 
 ## Limits
 

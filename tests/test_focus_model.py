@@ -365,7 +365,7 @@ class LiveLevels(unittest.TestCase):
         self.assertEqual(self.clf.level, "focused")
 
     def test_leniency_lowers_the_thresholds(self):
-        self.assertEqual([thr for _, thr in fm.LEVELS], [0.0, 0.25, 0.50, 0.75])
+        self.assertEqual([thr for _, thr in fm.LEVELS], [0.0, 0.275, 0.525, 0.775])
         self.step(53, n=3)                                             # under the old 0.55 line, over the new one
         self.assertEqual(self.clf.level, "focused")
 

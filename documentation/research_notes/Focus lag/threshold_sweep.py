@@ -25,7 +25,7 @@ OUT = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else None
 import measure_lag as ml                                              # noqa: E402  (chdirs to the repo, imports xm20)
 
 fm = ml.fm
-LENIENCIES = [0.10, 0.05, 0.0, -0.05, -0.10, -0.15]                   # "focused" from 0.45 to 0.70
+LENIENCIES = [0.10, 0.05, 0.025, 0.0, -0.05, -0.10, -0.15]        # "focused" from 0.45 to 0.70
 DWELLS_DOWN = [6, 3]
 UP = fm.LEVEL_DWELL_UP
 HYST = fm.LEVEL_HYST
@@ -141,7 +141,7 @@ def score(sessions, leniency, down):
                     break
     relax_caught = relax_off / max(relax_n, 1)
     focus_kept = focus_on / max(focus_n, 1)
-    return {"leniency": leniency, "focused_from": round(0.55 - leniency, 2), "down_s": down,
+    return {"leniency": leniency, "focused_from": round(0.55 - leniency, 3), "down_s": down,
             "relax_caught": round(relax_caught, 3), "focus_kept": round(focus_kept, 3),
             "balanced": round((relax_caught + focus_kept) / 2, 3),
             "false_drops_per_10min_focus": round(drops / max(focus_n, 1) * 600, 1),

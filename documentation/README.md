@@ -47,7 +47,7 @@ with answers, and a chapter mapping it all onto the XM20 code.
 | [Forehead EEG focus literature](reports/Forehead%20EEG%20focus%20literature.md) | 2026-11-10 | The literature review: the ten closest published systems, validation leaks, artifacts, adapt's actuators, how to evaluate, and a roadmap (A, B, C) | 2, 3 |
 | [Focus and unfocus labelling methods](reports/Focus%20and%20unfocus%20labelling%20methods.md) | 2026-11-16 | How research decides when a person was focused: behaviour, asking, the EEG itself. The design behind `collect1` | 2 |
 | [Entrainment and vehicle sleep](reports/Entrainment%20and%20vehicle%20sleep.md) | 2026-11-16 | "Frequency matching", why people sleep in cars and planes, and fourteen candidate features ranked | 3 |
-| [Focus estimate lag](reports/Focus%20estimate%20lag.md) | 2026-12-16 | How many seconds the focus number and level run behind a real switch, measured by replaying Ben's sessions; the lenient level calls most relaxing "focused"; a threshold test finds 0.55 (no leniency) the best trade | – |
+| [Focus estimate lag](reports/Focus%20estimate%20lag.md) | 2026-12-16 | How many seconds the focus number and level run behind a real switch, measured by replaying Ben's sessions; the lenient level calls most relaxing "focused"; a threshold test that moved the "focused" line to 0.525 (2026-12-21) | – |
 
 ### Research notes
 

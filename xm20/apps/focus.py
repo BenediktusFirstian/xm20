@@ -11,7 +11,7 @@ The name picks that person's data: their trained focus model if it is usable, ot
 'user' model, otherwise the band's own attention score. The name screen shows which.
 
 Levels, from the smoothed focus probability (focus_model.LEVELS, set leniently):
-  DEEP FOCUS  >= 75%      FOCUSED  50-75%      DISTRACTED  25-50%      MUCH DISTRACTED  < 25%
+  DEEP FOCUS  >= 77.5%    FOCUSED  52.5-77.5%  DISTRACTED  27.5-52.5%  MUCH DISTRACTED  < 27.5%
 A higher level is shown after 2 s, a lower one only after 6 s, and crossing a threshold needs a small
 extra margin, so the display does not flicker and a short dip is not called distraction. Seconds with
 a clench, big movement or poor contact are shown as artifact and hold the previous estimate (a blink is

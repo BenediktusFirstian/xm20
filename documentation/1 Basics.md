@@ -114,10 +114,10 @@ focus probability. If the person has no usable model, the apps fall back, in thi
 
 | Level | Smoothed probability |
 |---|---|
-| Deep focus | 75% and above |
-| Focused | 50 to 75% |
-| Distracted | 25 to 50% |
-| Much distracted | Below 25% |
+| Deep focus | 77.5% and above |
+| Focused | 52.5 to 77.5% |
+| Distracted | 27.5 to 52.5% |
+| Much distracted | Below 27.5% |
 
 The display is lenient on purpose. A higher level shows after 2 s, a lower one only after 6 s, and a threshold must be
 cleared by 4 points. With fewer than 20 clean seconds in the last minute the level is "unknown" and not a guess. A

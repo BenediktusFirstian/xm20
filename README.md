@@ -324,16 +324,16 @@ guess for someone the toolkit has never met.
 The viewer has no user: it only shows the band's live data, and its predicted state compares the bands with the same session's quiet seconds. Flappy only uses jaw clenches.
 
 Live, the probability is smoothed and mapped to four levels. The thresholds are set leniently (`LENIENCY`
-in `focus_model.py`, 5 points below the original 30 / 55 / 80%), and so is the dwell: a higher level shows
+in `focus_model.py`, 2.5 points below the original 30 / 55 / 80%), and so is the dwell: a higher level shows
 after 2 s, a lower one only after 6 s, so a short dip is not called distraction. A false "you are distracted"
 is the most annoying mistake this kind of system makes.
 
 | Level | Smoothed focus probability |
 |---|---|
-| deep focus | 75% and above |
-| focused | 50 to 75% |
-| distracted | 25 to 50% |
-| much distracted | below 25% |
+| deep focus | 77.5% and above |
+| focused | 52.5 to 77.5% |
+| distracted | 27.5 to 52.5% |
+| much distracted | below 27.5% |
 
 When fewer than 20 of the last 60 seconds were clean, the level is "unknown" (the focus app says "Too noisy")
 instead of a guess built from the few seconds left.

@@ -78,9 +78,12 @@ STEADY_TASK = "steady"
 # Levels from the smoothed focus probability. LENIENCY lowers every threshold, so a borderline second counts as
 # the better level. A higher level is shown once it has held LEVEL_DWELL_UP seconds, a lower one only after
 # LEVEL_DWELL_DOWN: a short dip is not called "distracted". Crossing a threshold needs an extra LEVEL_HYST.
-LENIENCY = 0.05
+# LENIENCY was 0.05 ("focused" from 0.50) until 2026-12-21. Replaying Ben's sessions showed that line let most relaxing
+# pass as "focused"; 0.025 ("focused" from 0.525) was the user's pick between that and 0.55
+# (documentation/reports/Focus estimate lag.md, threshold test).
+LENIENCY = 0.025
 BASE_LEVELS = [("much distracted", 0.00), ("distracted", 0.30), ("focused", 0.55), ("deep focus", 0.80)]
-LEVELS = [(name, max(0.0, thr - LENIENCY) if thr else 0.0) for name, thr in BASE_LEVELS]
+LEVELS = [(name, round(max(0.0, thr - LENIENCY), 4) if thr else 0.0) for name, thr in BASE_LEVELS]
 LEVEL_DWELL_UP = 2
 LEVEL_DWELL_DOWN = 6
 LEVEL_HYST = 0.04
