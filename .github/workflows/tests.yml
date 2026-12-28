@@ -1,0 +1,42 @@
+name: Tests
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+    name: Python ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install
+        run: pip install -e .
+      - name: Command line starts
+        run: xm20 --version
+      - name: Run the tests
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        shell: bash
+        # One process per test file, four at a time. A failing file prints everything it said.
+        run: |
+          ls tests/test_*.py | xargs -n1 basename -s .py | xargs -P 4 -I{} sh -c \
+            'if o=$(python -m unittest tests.{} 2>&1); then echo "{}: $(echo "$o" | grep ^Ran)"; else echo "$o"; echo "{}: FAILED"; exit 1; fi'
