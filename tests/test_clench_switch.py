@@ -46,13 +46,14 @@ class Rules(unittest.TestCase):
         self.assertAlmostEqual(ev[0]["held_s"], 1.0)
 
     def test_short_and_long_clenches_do_nothing(self):
-        self.assertEqual(results(run(LongClench(), [CLENCH] * 4 + [QUIET] * 3)[0]), ["too short"])
+        self.assertEqual(results(run(LongClench(), [CLENCH] * 3 + [QUIET] * 3)[0]), ["too short"])
+        self.assertEqual(results(run(LongClench(), [CLENCH] * 4 + [QUIET] * 3)[0]), ["switch"])       # 0.5 s: just enough
         self.assertEqual(results(run(LongClench(), [CLENCH] * 24 + [QUIET] * 3)[0]), ["too long"])
 
     def test_one_dip_is_forgiven_two_end_it(self):
-        ev, _ = run(LongClench(), [CLENCH] * 4 + [0.3] + [CLENCH] * 4 + [QUIET] * 3)
+        ev, _ = run(LongClench(), [CLENCH] * 3 + [0.3] + [CLENCH] * 3 + [QUIET] * 3)
         self.assertEqual(results(ev), ["switch"])
-        ev, _ = run(LongClench(), [CLENCH] * 4 + [0.3, 0.3] + [CLENCH] * 4 + [QUIET] * 3)
+        ev, _ = run(LongClench(), [CLENCH] * 3 + [0.3, 0.3] + [CLENCH] * 3 + [QUIET] * 3)
         self.assertEqual(results(ev), ["too short", "too short"])
 
     def test_a_wavering_clench_holds_but_only_a_strong_one_starts(self):
@@ -72,7 +73,7 @@ class Rules(unittest.TestCase):
         det = LongClench(mode="hold")
         ev, t = run(det, [CLENCH] * 7)
         self.assertEqual(results(ev), ["switch"])
-        self.assertAlmostEqual(t, 7 * C)                       # as soon as 0.8 s was passed, not at the release
+        self.assertAlmostEqual(ev[0]["t"], 4 * C)              # as soon as 0.5 s was reached, not at the release
         ev, _ = run(det, [CLENCH] * 30 + [QUIET] * 3, t0=t)    # holding on, even into a yawn: nothing more
         self.assertEqual(ev, [])
 
@@ -80,7 +81,7 @@ class Rules(unittest.TestCase):
         det = LongClench()
         ev, t = run(det, [CLENCH] * 5)
         det.feed(t + C, CLENCH, ok=False)
-        ev, _ = run(det, [CLENCH] * 4 + [QUIET] * 3, t0=t + C)
+        ev, _ = run(det, [CLENCH] * 3 + [QUIET] * 3, t0=t + C)
         self.assertEqual(results(ev), ["too short"])
 
     def test_hold_is_timed_by_chunks_not_by_bunched_arrival_times(self):
@@ -106,7 +107,7 @@ class OnTheSignal(unittest.TestCase):
         det = LongClench()
         events = []
         s.on_chunk_cb = lambda t, r, _b: events.append(det.feed(t, r))
-        plan = [(4.0, 0), (1.2, 350), (3.0, 0), (0.4, 350), (3.0, 0), (3.5, 350), (2.0, 0)]
+        plan = [(4.0, 0), (1.2, 350), (3.0, 0), (0.15, 350), (3.0, 0), (3.5, 350), (2.0, 0)]
         t, n = 1000.0, 0
         for seconds, emg in plan:
             for _ in range(int(seconds * FS)):

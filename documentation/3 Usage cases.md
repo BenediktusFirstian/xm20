@@ -99,7 +99,7 @@ from that day on into usable data.
 ## Hands-free control by jaw clench
 
 A jaw clench is a burst of muscle activity 10 to 20 times the quiet level, so it is detected far more reliably than
-any brain state. `flappy` uses it, and so does `switch` (built 2026-12-08): a deliberate clench held 0.8 to 2.5
+any brain state. `flappy` uses it, and so does `switch` (built 2026-12-08): a deliberate clench held 0.5 to 2.5
 seconds presses Ctrl+Tab, while shorter and longer ones are ignored. Because the band accepts a single connection,
 `hub` holds it and shares the stream with every app, so the switch can run beside focus or adapt. Tested in
 simulation only; how often ordinary chewing or talking would switch by mistake is still to be measured on the band
