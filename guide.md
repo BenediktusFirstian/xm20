@@ -1,7 +1,7 @@
 # XM20 quick guide
 
 A short tour of this repository: what it is, how to run it, and what each file is for. The
-[README](README.md) has the full detail on every command and on how the focus model works.
+[manual](documentation/MANUAL.md) has the full detail on every command and on how the focus model works.
 
 ## What this is
 
@@ -104,7 +104,9 @@ python xm20.py viewer --sim
 xm20.py              start here, the apps: python xm20.py <command>
 tools.py             the terminal tools: python tools.py <command>
 guide.md             this guide
-README.md            the full manual
+README.md            the introduction
+CHANGELOG.md         what changed in each version
+CONTRIBUTING.md      how to set up, test and commit a change
 requirements.txt     the libraries to install
 pyproject.toml       project settings, used by pip install -e .
 
@@ -132,7 +134,7 @@ xm20/                the code
 launchers/           double-click .bat files for Windows
 tests/               automatic checks of the code
 experiments/         one-off studies on public data
-documentation/       the research: summaries, reports and notes
+documentation/       the full manual (MANUAL.md) and the research: summaries, reports and notes
 
 data/                your recordings and logs (made when you run the apps)
 models/              your trained focus models (made when you run the apps)
@@ -170,5 +172,5 @@ This needs no band and takes about a minute.
 
 ## Read more
 
-- [README.md](README.md): every command and option, and how the focus model works
+- [documentation/MANUAL.md](documentation/MANUAL.md): every command and option, and how the focus model works
 - [documentation/README.md](documentation/README.md): the research behind it, starting with three short summaries

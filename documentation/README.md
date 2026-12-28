@@ -2,7 +2,8 @@
 
 Everything written about the XM20 headband toolkit that is not code: what the tool is, how its machine learning
 works, and what research says the band can and cannot be used for. Gathered into this folder on 2026-11-16. How to
-install and run the toolkit is in the [README](../README.md) one level up.
+install and run the toolkit is in the [README](../README.md) one level up, and every command and option is in the
+[manual](MANUAL.md).
 
 ## Start here: three summaries
 

@@ -3,7 +3,7 @@
 Written 2026-11-16 from the code as it stands (features v4). This is the short version. The longer explanations are
 [How XM20 turns EEG into focus](reports/How%20XM20%20turns%20EEG%20into%20focus.md) (the signal and the Fourier
 transform), [SVM and the 9 features explained](reports/SVM%20and%20the%209%20features%20explained.md) (the model) and
-[DEVICE.md](DEVICE.md) (the band's data format). The commands in full are in the [README](../README.md).
+[DEVICE.md](DEVICE.md) (the band's data format). The commands in full are in the [manual](MANUAL.md).
 
 **In one paragraph.** The XM20 is a Bluetooth headband with one dry electrode on the forehead. This toolkit connects to
 it from a laptop with no pairing and no phone app, reads the raw brain signal 256 times a second, and turns it into
