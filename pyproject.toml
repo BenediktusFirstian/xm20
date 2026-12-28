@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "xm20"
 description = "Tools for the NGTeco x WAGAWAGA XM20 (ZKBrain XMind20) single-electrode EEG headband: live viewer, per-user focus model, focus display, adaptive environment"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Benediktus" }]
 keywords = ["eeg", "bci", "neurosky", "thinkgear", "bluetooth", "focus"]
 classifiers = [

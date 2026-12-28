@@ -111,3 +111,7 @@ Alpha, developed and tested on Windows. The clench switch has only been tried br
 no full nap has been recorded yet.
 
 Recordings and trained models stay in `data/` and `models/` on your computer, and git ignores both.
+
+## Licence
+
+[MIT](LICENSE): use and change it freely, as long as the copyright notice stays with it.
