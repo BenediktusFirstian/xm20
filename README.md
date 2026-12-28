@@ -78,9 +78,32 @@ or muscle. Every session is re-centred on its own average, which mattered more t
 | [Quick guide](guide.md) | Running the apps, and what each file is for |
 | [Manual](documentation/MANUAL.md) | Every command and option, the model in detail, troubleshooting |
 | [Research](documentation/README.md) | Summaries, reports and notes behind the design |
+| [References](documentation/REFERENCES.md) | The papers and datasets, by topic |
 | [Device notes](documentation/DEVICE.md) | The band's Bluetooth service and packet format |
 | [Changelog](CHANGELOG.md) | What changed in each version |
 | [Contributing](CONTRIBUTING.md) | Setting up, testing and committing a change |
+
+## Papers this rests on
+
+The design follows published work, and the [full list](documentation/REFERENCES.md) has 302 entries. The ones that shaped
+it most:
+
+| Paper | What it changed here |
+| --- | --- |
+| [Zhang et al. 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC8156270/) | The closest study: one dry forehead electrode and an SVM per person, 73% correct |
+| [Whitham et al. 2007](https://pubmed.ncbi.nlm.nih.gov/17574912/) | Above 20 Hz the scalp signal is mostly muscle, so the EEG features stop at 25 Hz |
+| [Donoghue et al. 2020](https://doi.org/10.1523/ENEURO.0192-20.2020) | Band ratios mostly follow the spectrum's slope, so the slope is its own feature |
+| [Hjorth 1970](<https://doi.org/10.1016/0013-4694(70)90143-4>) | The mobility and complexity features |
+| [Pope et al. 1995](<https://doi.org/10.1016/0301-0511(95)05116-3>) | NASA's engagement index, used as one feature |
+| [Li et al. 2020](https://doi.org/10.1109/TPAMI.2020.2973153) | Block designs inflate scores, so whole sessions are held out |
+| [Jin et al. 2020](https://pmc.ncbi.nlm.nih.gov/articles/PMC7689771/) | A model trained on task demand does not detect mind-wandering |
+| [Westwood et al. 2025](https://pubmed.ncbi.nlm.nih.gov/39661381/) | Neurofeedback did little for ADHD in blinded ratings, so the drone is a display, not a trainer |
+
+It also uses or compares itself with other people's work:
+[ezscore-f](https://github.com/coonwg1/ezscore) ([Coon et al. 2025](https://doi.org/10.1101/2025.06.02.657451)),
+[SingLEM](https://github.com/ttlabtuat/SingLEM) ([Sukhbaatar et al. 2026](https://doi.org/10.1109/JBHI.2026.3732223)),
+[BrainFlow](https://brainflow.org), and two public datasets, [EEGMAT](https://doi.org/10.3390/data4010014) and a
+[single-channel workload set](https://doi.org/10.17632/gy4sbnn389).
 
 ## Status
 

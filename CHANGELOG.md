@@ -11,6 +11,7 @@ The version is `__version__` in `xm20/__init__.py`.
 - Readings from SingLEM and BrainFlow, two models trained on other people's EEG, in the focus app and the drone.
 - A report on how far the focus estimate runs behind a real change, and a test of stricter focus thresholds.
 - Automatic tests on GitHub, this changelog and a contributing guide.
+- A checked list of the papers and datasets behind the research (`documentation/REFERENCES.md`).
 
 ### Changed
 

@@ -4,8 +4,8 @@ Written 2026-11-16. This summarises what the project learned about turning one f
 estimate: from published research, and from tests on the band's own data. The full material is in
 [Forehead EEG focus literature](reports/Forehead%20EEG%20focus%20literature.md),
 [Focus and unfocus labelling methods](reports/Focus%20and%20unfocus%20labelling%20methods.md) and
-[SVM and the 9 features explained](reports/SVM%20and%20the%209%20features%20explained.md). Every study named here is
-linked in those reports.
+[SVM and the 9 features explained](reports/SVM%20and%20the%209%20features%20explained.md). Every paper is listed in
+[REFERENCES.md](REFERENCES.md).
 
 **The six lessons.**
 
@@ -49,11 +49,11 @@ number of independent pieces is the number of blocks: 40.
 The published evidence behind the feature choice:
 
 - **Above 20 Hz is mostly muscle.** Under complete muscle paralysis, scalp power above 20 Hz fell 10 to 200 times
-  (Whitham 2007). In one beta-training study, half the trainees raised muscle tension instead of beta, and everyone
-  believed the training worked (Paluch 2017).
+  ([Whitham 2007](https://pubmed.ncbi.nlm.nih.gov/17574912/)). In one beta-training study, half the trainees raised muscle tension instead of beta, and everyone
+  believed the training worked ([Paluch 2017](https://pmc.ncbi.nlm.nih.gov/articles/PMC5357644/)).
 - **Below 3 Hz is mostly the eyes** at a forehead electrode.
 - **The classic ratios mostly measure the slope.** In 111 people the theta/beta ratio correlated 0.77 with the slope of
-  the spectrum's background and only 0.34 with theta itself (Donoghue 2020). So the slope is measured directly
+  the spectrum's background and only 0.34 with theta itself ([Donoghue 2020](https://doi.org/10.1523/ENEURO.0192-20.2020)). So the slope is measured directly
   (`exponent`), and the rhythms are measured above the background line.
 - **Dropping blink seconds biases the data.** With every second near a blink thrown away, only about 52% of windows
   survive at a resting blink rate, and fewer when the mind wanders, because people blink more then. So blinks are cut
@@ -83,7 +83,7 @@ without checking.
 
 ## The model: an RBF support vector machine
 
-An SVM draws the boundary between the focus points and the relax points that leaves the widest empty gap on each
+An SVM ([Cortes and Vapnik 1995](https://doi.org/10.1007/BF00994018)) draws the boundary between the focus points and the relax points that leaves the widest empty gap on each
 side. The RBF kernel lets that boundary curve. A sigmoid then turns the distance from the boundary into a probability.
 
 The settings are fixed (`C=1`, `gamma="scale"`, classes balanced). They are not searched, because with a handful of
@@ -117,7 +117,7 @@ The literature review found five shortcuts in the first training code. All five 
 | A within-block route could mark a 45% model usable | Neighbouring seconds are near-copies | Removed; replaced by a shuffle test |
 
 The reason this matters: when a published block-design experiment was rerun with the conditions interleaved, its
-accuracy fell to chance (Li et al.). The classifier had learned which block a second came from, not the condition.
+accuracy fell to chance ([Li et al.](https://doi.org/10.1109/TPAMI.2020.2973153)). The classifier had learned which block a second came from, not the condition.
 
 **The lines in the training report today.**
 
@@ -147,14 +147,14 @@ Accuracy falls as the label gets closer to real attention.
 
 | What the two classes are | Sensor | Published result |
 |---|---|---|
-| Different tasks or scenarios | One dry forehead electrode | 76.8% (Liu 2013, random folds) |
-| Steady against erratic inside one task | One dry forehead electrode | 73.5% (Zhang 2021, probably flattering) |
+| Different tasks or scenarios | One dry forehead electrode | 76.8% ([Liu 2013](https://pmc.ncbi.nlm.nih.gov/articles/PMC3812603/), random folds) |
+| Steady against erratic inside one task | One dry forehead electrode | 73.5% ([Zhang 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC8156270/), probably flattering) |
 | On-task against mind-wandering answers | 30 to 128 electrodes | 0.64 to 0.69 |
 | The same, on a person the model never saw | Various | 54 to 64% |
 
 **`collect` teaches the first rung.** Its two classes differ in what is on the screen, in breathing and in blinking,
 and a model can use any of that. A classifier trained on task demand could not predict mind-wandering at all, while
-one trained on the reports could (Jin 2020). The honest name for the current model is "engaged against resting".
+one trained on the reports could ([Jin 2020](https://pmc.ncbi.nlm.nih.gov/articles/PMC7689771/)). The honest name for the current model is "engaged against resting".
 
 **`collect1` moves to the second rung.** Both classes come from one letter task, labelled each second by how steadily
 the keys were pressed. Its labels are checked from the key presses alone before any EEG is trained on them: a session
@@ -197,8 +197,8 @@ focus itself. Per session, the held-out score runs from 78% (first session) down
 |---|---|---|---|
 | 2026-11-11 | Which classifier is best? | Table above | Re-centring matters more than the algorithm |
 | 2026-11-12 | Does blink rate help as an input? | New session 80.6% to 79.4%; same day 77.5% to 69.6% | No. It stays out. Retest if blocks get longer than 30 s |
-| 2026-11-12 | Can a model trained on public EEG (EEGMAT, 36 people, rest against mental arithmetic) replace calibration? | 69% on unseen public people. **30% on the band**, below chance | No. 6 of the 9 features move the opposite way in the public data |
-| 2026-11-12 | Same question on the band's own kind of sensor (Mendeley workload set, NeuroSky Fp1, 50 students) | Eyes-closed rest against maths: 88% on unseen people. Medium against hard maths: 48%. **On the band: 48 to 52%** | No. The device was not the problem. Public "rest" is eyes-closed rest, which is not the band's relax-against-focus contrast |
+| 2026-11-12 | Can a model trained on public EEG ([EEGMAT](https://doi.org/10.3390/data4010014), 36 people, rest against mental arithmetic) replace calibration? | 69% on unseen public people. **30% on the band**, below chance | No. 6 of the 9 features move the opposite way in the public data |
+| 2026-11-12 | Same question on the band's own kind of sensor ([Mendeley workload set](https://doi.org/10.17632/gy4sbnn389), NeuroSky Fp1, 50 students) | Eyes-closed rest against maths: 88% on unseen people. Medium against hard maths: 48%. **On the band: 48 to 52%** | No. The device was not the problem. Public "rest" is eyes-closed rest, which is not the band's relax-against-focus contrast |
 | 2026-11-12 | Does a formula with no calibration work? | 72% on the 4 sessions its signs were chosen on. The textbook engagement index: 52% | Shown beside the model in `focus` for comparison. Expect less on a new day |
 | 2026-11-12, rerun 2026-11-16 | Is a 2-minute calibration enough? | First try, two sessions 7 minutes apart: 81%, equal to the full model. Rerun across 6 sessions: **2 minutes 59%, one whole session 65%, all other sessions 66%** | Not across days. The first result was a same-day effect. Two minutes lands at the luck level; more sessions are what help |
 | 2026-11-16 | How much does the weak contact cost? | Noise about as large as the EEG. Projected 70% to 56–61%. **Measured: 57.2% against a luck level of 58.1%** | The reading is a coin flip on that contact. The lever left is the contact itself |

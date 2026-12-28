@@ -50,6 +50,10 @@ with answers, and a chapter mapping it all onto the XM20 code.
 | [Entrainment and vehicle sleep](reports/Entrainment%20and%20vehicle%20sleep.md) | 2026-11-16 | "Frequency matching", why people sleep in cars and planes, and fourteen candidate features ranked | 3 |
 | [Focus estimate lag](reports/Focus%20estimate%20lag.md) | 2026-12-16 | How many seconds the focus number and level run behind a real switch, measured by replaying Ben's sessions; the lenient level calls most relaxing "focused"; a threshold test that moved the "focused" line to 0.525 (2026-12-21) | – |
 
+### References
+
+[REFERENCES.md](REFERENCES.md): every paper and dataset, by topic, with a link to its record.
+
 ### Research notes
 
 The raw notes behind the three literature reports, with every source and how closely it was read (full text,

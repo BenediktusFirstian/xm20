@@ -149,7 +149,7 @@ The blink rate is logged too. It is kept out of the model because the letters ta
 
 ### What each feature did in your data
 
-From [models/ben_focus.json](../../models/ben_focus.json), 5 sessions. The number is the gap between the focus average and the relax average, measured in units of the feature's spread (Cohen's d), after re-centring. Positive means higher during focus. By convention, 0.2 is a small gap, 0.5 medium, 0.8 large.
+From `models/ben_focus.json` (kept on my computer, not in git), 5 sessions. The number is the gap between the focus average and the relax average, measured in units of the feature's spread (Cohen's d), after re-centring. Positive means higher during focus. By convention, 0.2 is a small gap, 0.5 medium, 0.8 large.
 
 | Feature | Gap | During focus |
 |---|---|---|
@@ -266,7 +266,7 @@ The sigmoid is fitted on blocks the SVM did not train on, so the percentages are
 
 ## 6. Where your model stands
 
-From [models/ben_focus.json](../../models/ben_focus.json), trained 2026-11-12 on 5 sessions (828 clean seconds).
+From `models/ben_focus.json` (kept on my computer, not in git), trained 2026-11-12 on 5 sessions (828 clean seconds).
 
 | Check | Score |
 |---|---|

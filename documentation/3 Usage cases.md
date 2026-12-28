@@ -4,7 +4,7 @@ Written 2026-11-16. This summarises what the research says about each thing the 
 what is unproven, and what to leave alone. The full material is in
 [Forehead EEG focus literature](reports/Forehead%20EEG%20focus%20literature.md) (the focus display, the drone and
 adapt) and [Entrainment and vehicle sleep](reports/Entrainment%20and%20vehicle%20sleep.md) (sound, light, breathing,
-sleep). Every study named here is linked in those reports.
+sleep). Every paper is listed in [REFERENCES.md](REFERENCES.md).
 
 **The short answer.** Nothing that works in this literature needs the brain signal in order to work: slow breathing,
 a break, a short nap, a calm sound the listener chose. What the literature lacks, in nearly every positive result, is
@@ -34,12 +34,12 @@ Ten published systems overlap this toolkit. The closest use the same kind of sen
 
 | Study | What it did | Result |
 |---|---|---|
-| Zhang 2021 | NeuroSky dry forehead electrode, per-person SVM, steady against erratic in one task | 73.5% (18 people); carried over to a lecture at 0.74 |
-| Liu 2013 | Same sensor family, SVM on band powers | 76.8%, with a test that inflates the number |
-| Ogino 2018 | Same sensor, drowsiness | 72.7%, falling to 66.1% on unseen people |
-| Szafir and Mutlu 2012 | Closed loop: a robot gave cues when engagement fell | Recall up 43%; later studies did not reproduce it |
-| Kosmyna and Maes 2019 (AttentivU) | One forehead electrode, a vibration when engagement stayed low for 15 s | Helped, but **random vibrations alone also raised measured engagement** from 28 to 35 |
-| NASA, 1995 to 2003 | The engagement index switching a task between manual and automatic | Beat yoked and random-switching controls |
+| [Zhang 2021](https://pmc.ncbi.nlm.nih.gov/articles/PMC8156270/) | NeuroSky dry forehead electrode, per-person SVM, steady against erratic in one task | 73.5% (18 people); carried over to a lecture at 0.74 |
+| [Liu 2013](https://pmc.ncbi.nlm.nih.gov/articles/PMC3812603/) | Same sensor family, SVM on band powers | 76.8%, with a test that inflates the number |
+| [Ogino 2018](https://pmc.ncbi.nlm.nih.gov/articles/PMC6308812/) | Same sensor, drowsiness | 72.7%, falling to 66.1% on unseen people |
+| [Szafir and Mutlu 2012](https://doi.org/10.1145/2207676.2207679) | Closed loop: a robot gave cues when engagement fell | Recall up 43%; later studies did not reproduce it |
+| [Kosmyna and Maes 2019](https://pmc.ncbi.nlm.nih.gov/articles/PMC6929136/) (AttentivU) | One forehead electrode, a vibration when engagement stayed low for 15 s | Helped, but **random vibrations alone also raised measured engagement** from 28 to 35 |
+| NASA, [1995](<https://doi.org/10.1016/0301-0511(95)05116-3>) to [2003](https://doi.org/10.1518/hfes.45.4.601.27092) | The engagement index switching a task between manual and automatic | Beat yoked and random-switching controls |
 
 What this means for `focus`: the reading is honest as "more like my task blocks than my rest blocks, over the last
 several seconds". It should be judged over 5 to 20 seconds, never per second. Ben's model scores about 70% on a new day
@@ -50,8 +50,8 @@ on a good contact ([2. ML in EEG](2%20ML%20in%20EEG.md)).
 The neurofeedback literature shows why "it feels like it works" is not evidence.
 
 - Across 38 randomised trials (2,472 people), the effect on attention symptoms rated by people who probably did not
-  know the treatment was **0.04**, which is nothing (Westwood 2025).
-- In a 2026 blinded trial, 81% of children on real feedback learned to shift their EEG, against 36% on sham, and
+  know the treatment was **0.04**, which is nothing ([Westwood 2025](https://pubmed.ncbi.nlm.nih.gov/39661381/)).
+- In a 2026 blinded trial ([Wang 2026](https://doi.org/10.1111/jcpp.70188)), 81% of children on real feedback learned to shift their EEG, against 36% on sham, and
   symptoms improved equally in both groups.
 - In healthy adults, every properly sham-controlled study reviewed was negative.
 
@@ -68,8 +68,8 @@ controlled results.** Adapt is extrapolating from two separately weak literature
 | Part | What adapt does today | What the evidence says |
 |---|---|---|
 | Screen | Warms from 6500 K to 4500 K on sustained low focus | **Contradicted in direction.** Every study that found an alerting effect of light colour found it for cooler, bluer light. By day the effect of a screen alone is probably tiny either way |
-| Sound | Crossfades from brown noise at 0.20 to pink noise at 0.25 | Noise colour is not the lever. White or pink noise slightly helped people with attention problems (+0.25) and slightly hurt those without (−0.21). Loudness matters more than colour |
-| Breaks | Not in adapt. `breathe` exists as a separate command | **The best-supported response.** Short breaks raise energy and lower fatigue (about 0.35), with a small effect on performance |
+| Sound | Crossfades from brown noise at 0.20 to pink noise at 0.25 | Noise colour is not the lever. White or pink noise slightly helped people with attention problems (+0.25) and slightly hurt those without (−0.21) ([Nigg 2024](https://pubmed.ncbi.nlm.nih.gov/38428577/)). Loudness matters more than colour |
+| Breaks | Not in adapt. `breathe` exists as a separate command | **The best-supported response.** Short breaks raise energy and lower fatigue (about 0.35), with a small effect on performance that was not significant ([Albulescu 2022](https://pmc.ncbi.nlm.nih.gov/articles/PMC9432722/)) |
 | Timing | Acts about 4 minutes after focus drops; the screen ramp finishes at about 5.5 minutes | Published loops act within 15 to 30 seconds through a brief cue. Adapt regulates slow disengagement, not moment-to-moment lapses. That is a fair choice, and the conservative limits match published design rules |
 
 Two risks follow from the table. If low focus is mostly drowsiness, warming the screen pushes the user further the same
@@ -111,9 +111,9 @@ Breathing at about six breaths a minute is the one kind of "frequency matching" 
 the body, not the brain. At that rate the breath falls in step with the body's blood-pressure reflex and heart rate
 swings widely with each breath.
 
-- A meta-analysis of 223 studies found it raises heart-rate variability during a session, right after one, and after
+- A meta-analysis of 223 studies ([Laborde 2022](https://doi.org/10.1016/j.neubiorev.2022.104711)) found it raises heart-rate variability during a session, right after one, and after
   weeks of practice.
-- The effect on stress and anxiety is small to moderate against control groups.
+- The effect on stress and anxiety is small to moderate against control groups ([Lehrer 2020](https://pubmed.ncbi.nlm.nih.gov/32385728/)).
 - For sleep the evidence is thin. No study in the notes shows that focus improves afterwards.
 
 Built as `python xm20.py breathe` (4 s in, 6 s out, a calm rating before and after). One trap: the focus score cannot
@@ -126,11 +126,11 @@ Seeing the stimulus frequency in the band's signal would show only that the stim
 
 | Method | Finding | Verdict |
 |---|---|---|
-| Binaural beats | In the one systematic review of EEG studies: 5 for, 8 against. None of four beta-rate ("focus") studies produced a beta response. The largest behaviour study found task scores fell | Do not build. The band's open-ear speakers also turn a binaural beat into an ordinary one |
-| Screen flicker | The strongest echo of any method, with weak and mixed benefit. Every rate a 60 Hz laptop screen can show lies inside the seizure-risk band (3 to 60 Hz) | Do not build |
-| 40 Hz sound | A medical research line for Alzheimer's. Healthy listeners felt no different | Do not build |
+| Binaural beats | In the one systematic review of EEG studies: 5 for, 8 against ([Ingendoh 2023](https://pmc.ncbi.nlm.nih.gov/articles/PMC10198548/)). None of four beta-rate ("focus") studies produced a beta response. The largest behaviour study found task scores fell ([Klichowski 2023](https://doi.org/10.1038/s41598-023-38313-4)) | Do not build. The band's open-ear speakers also turn a binaural beat into an ordinary one |
+| Screen flicker | The strongest echo of any method, with weak and mixed benefit. Every rate a 60 Hz laptop screen can show lies inside the seizure-risk band (3 to 60 Hz) ([Fisher 2022](https://doi.org/10.1111/epi.17175)) | Do not build |
+| 40 Hz sound | A medical research line for Alzheimer's. Healthy listeners felt no different ([Orozco Perez 2020](https://pmc.ncbi.nlm.nih.gov/articles/PMC7082494/)) | Do not build |
 | Sound timed to the brain's rhythm | The laptop and Bluetooth loop is 150 to 300 ms, one and a half to three alpha cycles. The sound would land at a random point | Do not build |
-| A 16 Hz flutter on music | One study, written by the vendor's staff, at p = 0.048, with no replication | Experiment only. The 16 Hz echo falls inside the range the focus features use, so the score could move with no change in focus |
+| A 16 Hz flutter on music | One study, written by the vendor's staff, at p = 0.048, with no replication ([Woods 2024](https://pmc.ncbi.nlm.nih.gov/articles/PMC11499863/)) | Experiment only. The 16 Hz echo falls inside the range the focus features use, so the score could move with no change in focus |
 
 ## Sleepiness, naps and vehicles
 
@@ -144,14 +144,16 @@ young adults test in the sleepy range to begin with.
 | Sleep debt, time of day | Strong | No. An app can only choose its timing |
 | Rocking at about 0.25 Hz | Mixed; works through the balance organs | No |
 | Seat vibration at 1 to 8 Hz | Weak; one lab | No. It is below the range of hearing |
-| Steady noise | Very low quality | Only as masking of sudden sounds |
+| Steady noise | Very low quality ([Riedy 2021](https://pubmed.ncbi.nlm.nih.gov/33007706/)) | Only as masking of sudden sounds |
 
 The lesson for a focus tool: when focus sags in the afternoon, the supported response is a break or a short nap, not a
 cleverer soundscape. A nap of about 10 minutes of actual sleep gave the largest immediate gain in alertness in the one
-study on nap length; 30 minutes left people groggy first.
+study on nap length; 30 minutes left people groggy first
+([Brooks and Lack 2006](https://pubmed.ncbi.nlm.nih.gov/16796222/)).
 
 **Noticing sleepiness with the band.** The signs that suit a forehead channel are rising theta, a steepening spectrum
-slope and thinning blinks, all of which the toolkit already computes. But comparable hardware reached only 66 to 73%,
+slope and thinning blinks, all of which the toolkit already computes. But comparable hardware reached only 66 to 73%
+([Ogino 2018](https://pmc.ncbi.nlm.nih.gov/articles/PMC6308812/)),
 with more than half of alert moments wrongly called drowsy. So a sleepiness hint would have to be rare, mild and easy
 to ignore, and it is an experiment, not a feature. A drowsiness alarm for driving is ruled out.
 
