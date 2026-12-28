@@ -2,6 +2,7 @@
 import asyncio
 import os
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -243,6 +244,15 @@ class WholeConnection(unittest.TestCase):
         self.assertTrue(self.wait(lambda: st.remembered_band() is None))          # forgotten at once
         self.assertTrue(self.wait(lambda: st.remembered_band() == NEW, 20))      # and taken again
         self.assertEqual(self.log, [NEW, NEW])
+
+    def test_forgetting_waits_for_a_reader(self):
+        st.remember_band(OLD)
+        reader = open(st.BAND_FILE, encoding="utf-8")
+        closer = threading.Timer(0.05, reader.close)
+        closer.start()
+        st.forget_band()
+        closer.join()
+        self.assertIsNone(st.remembered_band())
 
     def test_an_address_given_means_that_band_only(self):
         self.in_range[NEW] = -40

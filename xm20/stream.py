@@ -112,10 +112,14 @@ def remember_band(address):
 
 
 def forget_band():
-    try:
-        os.remove(BAND_FILE)
-    except OSError:
-        pass
+    for _ in range(10):
+        try:
+            os.remove(BAND_FILE)
+            return
+        except PermissionError:            # Windows will not delete a file another app is just reading
+            time.sleep(0.02)
+        except OSError:
+            return
 
 
 def looks_like_band(name, service_uuids):

@@ -19,6 +19,10 @@ The version is `__version__` in `xm20/__init__.py`.
 - Graphs are smoother, and windows can be resized.
 - The README is a short introduction. The full manual moved to `documentation/MANUAL.md`.
 
+### Fixed
+
+- Switching bands could fail to forget the old band on Windows when another app was reading the saved address.
+
 ## 0.4.0 (2026-12-02)
 
 ### Added
