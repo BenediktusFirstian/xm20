@@ -63,7 +63,7 @@ if "--seconds" in sys.argv:
 # and take no part in the predicted state.
 BAND_DEFS = [("Delta", 1, 4), ("Theta", 4, 8), ("Alpha", 8, 13), ("Beta", 13, 25), ("Gamma", 25, 45)]
 BAND_LABELS = {"Delta": "Delta (eyes)", "Gamma": "Gamma (muscle)"}
-BAND_COLORS = ["#6c5ce7", "#0984e3", "#00b894", "#e1a100", "#d63031"]
+BAND_COLORS = ["#a78bfa", "#3ea6ff", "#00b894", "#e1a100", "#ff5d5d"]
 SLOW_N = int(SLOW_S * FS)
 CLEAN_MIN = 2             # fewer blink-free 2 s spectra than this in the last 8 s: the ratios are not trusted
 EYES_CLOSED_ALPHA = 0.4   # alpha's share of theta + alpha + beta; about a quarter with no alpha rhythm at all
@@ -74,16 +74,18 @@ FRAME_MS = 33             # the EEG line is redrawn this often (about 30 times a
 SHOW_DELAY_S = 0.25       # the EEG line is shown this late, so a burst of samples slides in from the right edge
 SCALE_HOLD_S = 8.0        # a graph's height scale narrows only after the data stayed smaller for this long
 PANEL_W = 360             # width of the info panel, in layout pixels
-PAPER = "#f7f8fa"         # the window's background
+PAPER, PLOT = "#17122e", "#251d4a"      # the window's background and a graph's: xm20/ui.py BG and PANEL
+INK, FADED, RULE = "#e6e3f5", "#5d5496", "#342b5f"  # the signal and the text; the signal when stale; grid lines
+BANNER_IDLE = "#4d4480"   # the banner while nothing is known yet (GREY is for text: too light under white)
 HISTORY_S = 180           # how far back "this session's normal" reaches
 WARMUP_S = 30
 SMOOTH_STEPS = 12         # the state reads the mean of the last ~3 s, not one noisy 2 s window
 HOLD_S = 2.0              # a new state must hold this long before it shows (contact and artifact show at once)
 STALE_S = 3.0             # no samples for this long = connection lost
 
-GREEN, ORANGE, RED, GREY, BLUE, PURPLE = "#00b894", "#e17055", "#d63031", "#636e72", "#0984e3", "#6c5ce7"
+GREEN, ORANGE, RED, GREY, BLUE, PURPLE = "#00b894", "#f08a5d", "#ff5d5d", "#9a93c0", "#2f9bf0", "#a78bfa"
 STATE_COLORS = {
-    "focused": BLUE, "relaxed": GREEN, "eyes closed": PURPLE, "drowsy": "#8e44ad", "tense": ORANGE,
+    "focused": BLUE, "relaxed": GREEN, "eyes closed": PURPLE, "drowsy": "#d28bff", "tense": ORANGE,
     "neutral": GREY, "movement / muscle": ORANGE, "poor contact": RED, "no skin contact": RED,
     "settling in": GREY, "warming up": GREY,
 }
@@ -371,11 +373,11 @@ def main():
 
     sharp_windows()
     fine_timer()
-    try:
-        matplotlib.style.use("seaborn-v0_8-whitegrid")
-    except OSError:
-        pass
-    matplotlib.rcParams.update({"font.size": 10, "axes.titlesize": 12, "axes.titleweight": "bold"})
+    matplotlib.rcParams.update({
+        "font.size": 10, "axes.titlesize": 12, "axes.titleweight": "bold",
+        "figure.facecolor": PAPER, "axes.facecolor": PLOT, "axes.edgecolor": RULE, "axes.labelcolor": GREY,
+        "text.color": INK, "xtick.color": GREY, "ytick.color": GREY, "axes.grid": True, "grid.color": RULE,
+        "grid.linewidth": 0.8, "axes.axisbelow": True, "xtick.major.size": 0, "ytick.major.size": 0})
 
     stream = XM20Stream(sim=SIM).start()
     an = Analyzer(stream)
@@ -396,7 +398,7 @@ def main():
 
     # the words are the window's own labels: sharp at any size, and they cost nothing to change. (Drawn by the
     # graph library, the panel alone took a tenth of a second to redraw.)
-    banner = tk.Label(root, text="starting...", bg=GREY, fg="white", font=(FONT, 13, "bold"), pady=px(7))
+    banner = tk.Label(root, text="starting...", bg=BANNER_IDLE, fg="white", font=(FONT, 13, "bold"), pady=px(7))
     banner.pack(fill="x", padx=px(14), pady=(px(10), px(4)))
     panel = tk.Frame(root, bg=PAPER, width=px(PANEL_W))
     panel.pack(side="right", fill="y", padx=(0, px(12)), pady=(0, px(8)))
@@ -407,7 +409,7 @@ def main():
     why_lbl = tk.Label(panel, text="", bg=PAPER, fg=GREY, font=(FONT, 10), anchor="w", justify="left",
                        wraplength=px(PANEL_W - 10))
     why_lbl.pack(fill="x", pady=(0, px(8)))
-    info_lbl = tk.Label(panel, text="", bg=PAPER, fg="#2d3436", font=("Consolas", 10), anchor="nw", justify="left")
+    info_lbl = tk.Label(panel, text="", bg=PAPER, fg=INK, font=("Consolas", 10), anchor="nw", justify="left")
     info_lbl.pack(fill="x")
     tk.Label(panel, text="One forehead channel. Delta here is mostly eye movement and blinks, not sleep; gamma is "
                          "mostly muscle. The state uses theta, alpha and beta only, compared with this session. "
@@ -424,7 +426,7 @@ def main():
 
     # everything that moves is "animated": the library leaves it out of its own (slow) drawing, and each frame
     # puts just these lines back over a kept picture of the rest
-    (l_raw,) = ax_raw.plot([], [], lw=0.8, color="#2d3436", animated=True)
+    (l_raw,) = ax_raw.plot([], [], lw=0.8, color=INK, animated=True)
     ax_raw.set_title(f"EEG, last {RAW_S} s   (blue = blink, red = jaw clench)", loc="left")
     ax_raw.set_xlim(-RAW_S, 0)
     ax_raw.set_ylabel("raw (device units)")
@@ -507,7 +509,7 @@ def main():
         """Four times a second: the connection, the predicted state, the band graph and the words."""
         label, colour, connected = connection_state(stream, SIM)
         short, _, rest = label.partition("  ")
-        put(banner, "banner", text=label, bg=colour)
+        put(banner, "banner", text=label, bg=BANNER_IDLE if colour == GREY else colour)
         root.title(f"{title}  [{short}]")
         m = an.step() if connected else None
         shown["live"], shown["m"] = bool(m), m
@@ -517,9 +519,9 @@ def main():
                 put(state_lbl, "state", text=short, fg=RED if "LOST" in short or "ERROR" in short else colour)
                 put(why_lbl, "why", text=rest.strip())
                 put(info_lbl, "info", text="\n".join(band_search_lines(stream)))
-                l_raw.set_color("#b2bec3")
+                l_raw.set_color(FADED)
             return
-        l_raw.set_color("#2d3436")
+        l_raw.set_color(INK)
         hist = [h for h in an.hist if h["t"] >= now - BANDS_S]
         ago = np.array([h["t"] - now for h in hist])
         top = 0.2

@@ -8,6 +8,12 @@ The version is `__version__` in `xm20/__init__.py`.
 
 - Clench switch (`switch`): hold a jaw clench for 0.5 to 2.5 s to press Ctrl+Tab or other keys.
 - Band sharing (`hub`): several apps can read one band at the same time.
+- One colour scheme for every window, the deep indigo and purple of the band's phone app: it is set in
+  `xm20/ui.py`, and the viewer changed from its light look to this dark one. The two games keep their scenery.
+- A home window (`python xm20app.py`, or `home`): holds and shares the band, and starts every app from a tile.
+  The person is changed at the top, Connect opens the viewer, and the apps are on three pages opened from cards.
+  The home page also shows the days of this week with a recording and the latest focus, nap, breathing and
+  calibration figures.
 - Readings from SingLEM and BrainFlow, two models trained on other people's EEG, in the focus app and the drone.
 - A report on how far the focus estimate runs behind a real change, and a test of stricter focus thresholds.
 - Automatic tests on GitHub, this changelog and a contributing guide.
@@ -22,6 +28,9 @@ The version is `__version__` in `xm20/__init__.py`.
 
 ### Fixed
 
+- Simulated sessions no longer enter any model: training leaves out sessions marked simulated, and a session read
+  through `hub --sim` is now marked simulated as well. `collect --sim` saves its session and trains nothing.
+- The focus log marks seconds read from a simulated signal, and `focus --report` leaves them out.
 - Switching bands could fail to forget the old band on Windows when another app was reading the saved address.
 
 ## 0.4.0 (2026-12-02)

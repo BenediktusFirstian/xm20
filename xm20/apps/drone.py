@@ -91,7 +91,7 @@ NAME_NOTES = {
 ZONE = [pygame.Color(LEVEL_COLORS[n]) for n in LEVEL_NAMES]
 
 WHITE = pygame.Color(245, 246, 250)
-INK = pygame.Color(30, 39, 46)
+INK = pygame.Color(23, 18, 46)               # the windows' dark indigo (xm20/ui.py BG)
 DIM = pygame.Color(128, 142, 155)
 GOLD = pygame.Color(255, 211, 42)
 RED = pygame.Color(255, 63, 52)

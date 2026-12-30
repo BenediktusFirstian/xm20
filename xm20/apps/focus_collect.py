@@ -56,8 +56,9 @@ from datetime import datetime
 from xm20.stream import XM20Stream, FS
 from xm20.profile import current_user, set_current, is_shared
 from xm20.focus_model import (extract_row, save_session, list_sessions, append_session_index, train, format_report,
-                              load_rows, clean_rows, load_meta, slug, rebuild_shared, known_users, FEATURE_VERSION)
-from xm20.ui import (BG, FG, DIM, PANEL, GREEN, ORANGE, RED, BLUE, FONT, beep, connection_status, SmoothDot,
+                              load_rows, clean_rows, load_meta, slug, rebuild_shared, known_users, FEATURE_VERSION,
+                              ONLY_SIMULATED)
+from xm20.ui import (BG, FG, DIM, PANEL, GREEN, ORANGE, RED, BLUE, ACCENT, RAISED, FONT, beep, connection_status, SmoothDot,
                      fine_timer, fit_window, sharp_windows)
 
 
@@ -215,8 +216,8 @@ class CollectApp(tk.Tk):
         self.answer_var = tk.StringVar()
         self.answer = tk.Entry(self, textvariable=self.answer_var, font=(FONT, 22), width=6, justify="center")
         self.answer.bind("<Return>", lambda e: self.submit_answer())
-        self.btn = tk.Button(self, text="", bg="#485460", fg=FG, font=(FONT, 12), relief="flat", padx=16, pady=6)
-        self.btn2 = tk.Button(self, text="", bg=BLUE, fg="white", font=(FONT, 12, "bold"), relief="flat", padx=16, pady=6)
+        self.btn = tk.Button(self, text="", bg=RAISED, fg=FG, font=(FONT, 12), relief="flat", padx=16, pady=6)
+        self.btn2 = tk.Button(self, text="", bg=ACCENT, fg="white", font=(FONT, 12, "bold"), relief="flat", padx=16, pady=6)
         self.summary = tk.Text(self, height=17, width=100, bg=PANEL, fg=FG, font=("Consolas", 9), relief="flat")
 
         # name screen
@@ -225,7 +226,7 @@ class CollectApp(tk.Tk):
         self.name_var = tk.StringVar(value=current_user() or "")
         self.entry = tk.Entry(self.name_frame, textvariable=self.name_var, font=(FONT, 16), width=22)
         self.entry.grid(row=1, column=0, pady=6, sticky="w")
-        tk.Button(self.name_frame, text="Start session", command=self.start, bg=BLUE, fg="white",
+        tk.Button(self.name_frame, text="Start session", command=self.start, bg=ACCENT, fg="white",
                   font=(FONT, 13, "bold"), relief="flat", padx=18, pady=6).grid(row=1, column=1, padx=14)
         self.entry.bind("<Return>", lambda e: self.start())
         picker = tk.Frame(self.name_frame, bg=BG)
@@ -304,6 +305,11 @@ class CollectApp(tk.Tk):
         raw, es = self.raw_cap or [], self.es_cap or []
         self.raw_cap = self.es_cap = None
         return raw, es
+
+    def made_up(self):
+        """The signal of this session was not a person's: --sim, or a hub that shares a simulated band, which this
+        app is not told about when it starts. The saved session says so, and training leaves it out."""
+        return bool(SIM or self.stream.simulated)
 
     # ------------------------------------------------------------ drawing helpers
     def draw_dot(self, r=12, text="", colour=BLUE):
@@ -403,7 +409,7 @@ class CollectApp(tk.Tk):
     def update_name_info(self):
         n = self.n_blocks
         for k, b in self.block_btns.items():
-            b.config(bg=BLUE if k == n else PANEL, fg="white" if k == n else DIM)
+            b.config(bg=ACCENT if k == n else PANEL, fg="white" if k == n else DIM)
         nf = n // 2                                  # relax or focus gets the odd block; the order alternates per session
         n_letters = {"mixed": (nf + 1) // 2, "letters": nf}.get(TASK, 0)   # each ends with ~6 s to type the count
         total = (n * (BLOCK_S + INTRO_S) + n_letters * 6) / 60
@@ -669,7 +675,8 @@ class CollectApp(tk.Tk):
             self.btn.config(text="Close", command=self.close)
             self.btn.pack(pady=10)
             return
-        path = save_session(self.user, self.rows, raw=raw, esense=es)
+        sim = self.session_sim = self.made_up()
+        path = save_session(self.user, self.rows, raw=raw, esense=es, sim=sim)
         n = len(self.rows)
         clean = [r for r in self.rows if not r["artifact"] and not r["warmup"] and not r["lapse"]]
         lapsed = sum(1 for r in self.rows if r["lapse"] and not r["artifact"] and not r["warmup"])
@@ -697,10 +704,11 @@ class CollectApp(tk.Tk):
             "typing_pauses": ";".join(str(len(st["pauses"])) for st in typed),
             "typing_paused_s": ";".join(f"{st['paused_s']:.1f}" for st in typed),
             "lapse_rows": lapsed,
-            "sim": int(SIM), "features": FEATURE_VERSION, "raw_s": round(len(raw) / FS),
+            "sim": int(sim), "features": FEATURE_VERSION, "raw_s": round(len(raw) / FS),
         })
         self.instr.config(text=f"Session saved, {self.user}")
-        self.sub.config(text=f"{n} rows, {len(clean)} clean ({nf} focus / {nr} relax).{task_line}\nTraining the model on all your sessions...", fg=DIM)
+        self.sub.config(text=f"{n} rows, {len(clean)} clean ({nf} focus / {nr} relax).{task_line}\nTraining the model on all your sessions..."
+                             + ("\nThe signal was made up: the session is marked simulated and kept out of every model." if sim else ""), fg=DIM)
         self.summary.delete("1.0", "end")
         self.summary.insert("1.0", f"Saved {path}\n\nTraining...")
         self.summary.pack(pady=8)
@@ -745,6 +753,14 @@ class CollectApp(tk.Tk):
                                 fg=GREEN if res["cv_accuracy"] >= 0.75 else ORANGE)
             else:
                 self.sub.config(text=f"{built}. Still too weak to use: see the verdict below, then collect another session.", fg=ORANGE)
+            if self.session_sim:
+                self.sub.config(text=self.sub.cget("text") + "\nThis session was simulated: it is saved, but not "
+                                                             "part of the model.")
+        elif ONLY_SIMULATED in res:
+            report = (f"No model was trained. This session's signal was made up, and {self.user} has no session recorded "
+                      "from the band.\nSimulated sessions are saved, marked as simulated, and never used for a model.")
+            self.sub.config(text="Session saved and marked simulated. No model is trained from a made-up signal.",
+                            fg=ORANGE)
         elif "need at least" in res:
             report = (f"Not enough blocks to train a model yet ({res.split('have ')[-1]}; need {TRAIN_MIN_BLOCKS}: "
                       "2 focus + 2 relax).\nThis session is saved: the next session for the same name builds on it.")

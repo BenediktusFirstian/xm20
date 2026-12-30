@@ -331,6 +331,89 @@ class Training(unittest.TestCase):
         self.assertIn("older version", clf.reason)
 
 
+class SimulatedSessions(unittest.TestCase):
+    """A session recorded from a made-up signal must never enter a real person's model, nor the shared one."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = fm.DATA_DIR, fm.MODEL_DIR
+        fm.DATA_DIR = os.path.join(self.tmp.name, "focus")       # never the real data/ and models/
+        fm.MODEL_DIR = os.path.join(self.tmp.name, "models")
+        os.makedirs(fm.DATA_DIR)
+        os.makedirs(fm.MODEL_DIR)
+        self.rng = np.random.default_rng(3)
+
+    def tearDown(self):
+        fm.DATA_DIR, fm.MODEL_DIR = self.saved
+        self.tmp.cleanup()
+
+    def session(self, user, name, sim=None, t0=0.0):
+        """A saved session. sim: "file" marks it with its .sim file, "list" in the sessions list (the old way)."""
+        os.makedirs(fm.user_dir(user), exist_ok=True)
+        path = os.path.join(fm.user_dir(user), name + ".csv")
+        rows = [{**r, "fv": fm.FEATURE_VERSION} for r in fake_session(self.rng, name, 0.0, t0=t0)]
+        fm._write_rows(path, rows, name)
+        if sim == "file":
+            open(fm.sim_marker(path), "w").close()
+        with open(os.path.join(fm.DATA_DIR, "sessions.csv"), "a", newline="", encoding="utf-8") as fh:
+            if fh.tell() == 0:
+                fh.write("session,user,sim\n")
+            fh.write(f"{name},{user},{int(sim == 'list')}\n")
+        return path
+
+    def names(self, paths):
+        return [os.path.basename(p)[:-4] for p in paths]
+
+    def test_a_real_persons_simulated_sessions_are_left_out_of_training(self):
+        self.session("Anna", "d1")
+        self.session("Anna", "d2", t0=1000)
+        self.session("Anna", "fake1", sim="file", t0=2000)
+        self.session("Anna", "fake2", sim="list", t0=3000)
+        self.assertEqual(self.names(fm.simulated_sessions("Anna")), ["fake1", "fake2"])
+        self.assertEqual(self.names(fm.list_sessions("Anna")), ["d1", "d2"])
+        self.assertEqual({r["session"] for r in fm.load_rows("Anna")}, {"d1", "d2"})
+        meta = fm.train("Anna")
+        self.assertEqual((meta["n_sessions"], meta["simulated_left_out"]), (2, 2))
+        self.assertEqual(sorted(meta["per_session"]), ["d1", "d2"])
+        self.assertIn("left out: 2 simulated session(s)", fm.format_report(meta))
+
+    def test_the_mark_in_the_list_belongs_to_one_person(self):
+        self.session("Anna", "same")
+        self.session("Budi", "same", sim="list")
+        self.assertEqual(fm.simulated_sessions("Anna"), [])
+        self.assertEqual(self.names(fm.simulated_sessions("Budi")), ["same"])
+
+    def test_a_name_with_nothing_but_simulated_sessions_gets_no_model(self):
+        self.session("simtest", "fake1", sim="file")
+        self.session("simtest", "fake2", sim="file", t0=1000)
+        self.assertEqual(fm.list_sessions("simtest"), [])
+        self.assertEqual(fm.load_rows("simtest"), [])
+        with self.assertRaises(ValueError) as e:
+            fm.train("simtest")
+        self.assertIn(fm.ONLY_SIMULATED, str(e.exception))
+        self.assertIsNone(fm.load_meta("simtest"))
+        self.assertEqual(os.listdir(fm.MODEL_DIR), [])           # nothing was written
+        self.session("simtest", "real", t0=2000)                # sessions from the band are used as ever
+        self.session("simtest", "real2", t0=3000)
+        self.assertEqual(self.names(fm.list_sessions("simtest")), ["real", "real2"])
+        self.assertEqual(fm.train("simtest")["simulated_left_out"], 2)
+
+    def test_the_shared_model_never_pools_a_simulated_session(self):
+        self.session("Anna", "d1")
+        self.session("Anna", "fake", sim="file", t0=1000)
+        self.session("simtest", "fake1", sim="file")
+        meta = fm.train_shared()
+        self.assertEqual(meta["people"], ["Anna"])
+        self.assertEqual(meta["n_sessions"], 1)
+
+    def test_save_session_marks_it(self):
+        rows = [{**r, "fv": fm.FEATURE_VERSION} for r in fake_session(self.rng, "x", 0.0)]
+        path = fm.save_session("Anna", rows, sim=True)
+        self.assertTrue(os.path.exists(fm.sim_marker(path)))
+        self.assertEqual(fm.simulated_sessions("Anna"), [path])
+        self.assertEqual(fm.list_sessions("Anna"), [])
+
+
 class LiveLevels(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

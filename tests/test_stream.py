@@ -262,11 +262,24 @@ class WholeConnection(unittest.TestCase):
         self.assertIsNone(st.remembered_band())
 
 
+class MadeUpSignal(unittest.TestCase):
+    def test_a_stream_knows_when_its_signal_is_made_up(self):
+        self.assertTrue(XM20Stream(sim=True).simulated)
+        s = XM20Stream()                                        # never started
+        self.assertFalse(s.simulated)
+        s._hub_info({"status": "streaming", "band": "C0:11:22:33:44:55"})
+        self.assertFalse(s.simulated)                           # a hub that shares the real band
+        s._hub_info({"status": "sim", "band": "simulation"})
+        self.assertTrue(s.simulated)
+        s._hub_info({"status": "streaming", "band": "C0:11:22:33:44:55"})
+        self.assertTrue(s.simulated)                            # it stays: part of what was recorded was made up
+
+
 class CommandLines(unittest.TestCase):
     def test_apps_and_tools_are_separate(self):
         from xm20 import cli
         self.assertEqual(set(cli.APPS), {"viewer", "collect", "collect1", "focus", "drone", "adapt", "flappy",
-                                         "breathe", "nap", "nap_viewer", "switch", "hub"})
+                                         "breathe", "nap", "nap_viewer", "switch", "hub", "home"})
         self.assertEqual(set(cli.TOOLS), {"train", "report", "models", "relabel", "scan", "napscore",
                                           "ezscore-setup", "pretrained-setup", "pretrained-train"})
 

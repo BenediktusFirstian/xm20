@@ -12,6 +12,7 @@ xm20_stream.py - shared live connection to the XM20 (XMind20) EEG headband.
     s.events                    # queue of ("clench"|"blink", time, strength)
     s.clench_level              # 0..1.5 live meter (1.0 = trigger threshold)
     s.status                    # "connecting" / "streaming" / "reconnecting" / "sim"
+    s.simulated                 # True once any of the signal was made up (sim=True, or read through `hub --sim`)
     s.via_hub                   # True while the signal comes from the hub (xm20.py hub), not straight from the band
     s.on_chunk_cb               # optional f(t, clench_ratio, blink_ratio) for every 125 ms chunk (the clench switch)
     s.stop()
@@ -261,6 +262,9 @@ class XM20Stream:
     def __init__(self, sim: bool = False, address: str | None = None, sensitivity: float = 1.0,
                  use_hub: bool = True):
         self.sim = sim
+        self.simulated = sim        # True once any of this stream's signal was made up: sim itself, or a hub that
+        #                             shares a simulated band (hub --sim). It never goes back to False: what is
+        #                             saved from this stream is marked simulated and kept out of training
         self.sim_state = "relax"    # simulation only: "relax" or "focus" changes the fake signal
         self.sim_clench_every = (10.0, 20.0)   # simulation only: seconds between fake clenches (Flappy wants more)
         self.sim_long_share = 0.0   # simulation only: share of fake clenches held 1.0-1.8 s instead of 0.5 s
@@ -554,6 +558,8 @@ class XM20Stream:
         """The hub's own state, shown by the apps as if this stream held the band."""
         st = info.get("status", "")
         band = info.get("band")
+        if st == "sim" or band == "simulation":
+            self.simulated = True                           # the hub's band is made up, though this app was not told
         if self._hub_band and band and band != self._hub_band:
             self._clear_signal()                            # the hub switched bands: start from the new one's signal
         self._hub_band = band or self._hub_band

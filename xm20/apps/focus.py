@@ -54,7 +54,7 @@ from xm20.focus_model import FocusClassifier, extract_row, slug, LEVELS, known_u
 from xm20.rawfocus import RawFocus, WARMUP_S
 from xm20 import pretrained
 from xm20.paths import FOCUS_LOG_DIR as LOG_DIR
-from xm20.ui import (BG, FG, DIM, PANEL, ORANGE, RED, GREEN, BLUE, PURPLE, FONT, LEVEL_COLORS, connection_status, mmss,
+from xm20.ui import (BG, FG, DIM, PANEL, ORANGE, RED, GREEN, BLUE, PURPLE, ACCENT, RAISED, GRID, FONT, LEVEL_COLORS, connection_status, mmss,
                      fit_window, sharp_windows)
 
 LEVEL_NAMES = [name for name, _ in LEVELS]
@@ -62,7 +62,8 @@ ZONES = [(0.00, 0.30, "much distracted"), (0.30, 0.55, "distracted"), (0.55, 0.8
 RANGES = [(120, "2 min"), (300, "5 min"), (900, "15 min"), (3600, "1 hour")]
 HISTORY_S = 3600
 LOG_FIELDS = ["t", "time", "p", "score", "level", "artifact", "attention", "meditation", "model", "p_nocal",
-              "level_nocal", "p_singlem", "level_singlem", "p_brainflow", "level_brainflow"]
+              "level_nocal", "p_singlem", "level_singlem", "p_brainflow", "level_brainflow", "sim"]
+# sim: 1 for a second read from a made-up signal (--sim, or a hub sharing a simulated band); --report leaves it out
 MAIN_NAMES = {"model": "SVM model", "user_model": "shared SVM model", "attention": "band attention score"}
 NOCAL = BLUE                 # the no-calibration line and its legend
 # the estimates that run beside the main one: key, name in the legend, line colour, key that hides / shows it
@@ -70,8 +71,6 @@ EXTRAS = [("nocal", "NO CALIBRATION", NOCAL, "n"), ("singlem", "SINGLEM", PURPLE
           ("brainflow", "BRAINFLOW", "#ef5777", "b")]
 
 CARD = PANEL                 # card / chart background
-RAISED = "#485460"           # active segmented-control button
-GRID = "#3d4652"             # chart grid lines
 SS = 2                       # the graph is drawn this many times its size and reduced: soft-edged lines
 
 
@@ -157,7 +156,7 @@ class FocusApp(tk.Tk):
         entry.bind("<Return>", lambda e: self.submit_name())
         entry.focus_set()
         entry.icursor("end")
-        tk.Button(row, text="Start", command=self.submit_name, bg=BLUE, fg="white", font=(FONT, 13, "bold"),
+        tk.Button(row, text="Start", command=self.submit_name, bg=ACCENT, fg="white", font=(FONT, 13, "bold"),
                   relief="flat", padx=22, pady=6, cursor="hand2").pack(side="left", padx=12)
         users = known_users()
         if users:
@@ -743,7 +742,7 @@ class FocusApp(tk.Tk):
         self.log_w.writerow([f"{row['t']:.1f}", datetime.fromtimestamp(row["t"]).isoformat(timespec="seconds"),
                              f"{self.clf.p:.3f}" if self.clf.p is not None else "", self.clf.score, level, int(art),
                              int(row["attention"]), int(row["meditation"]), self.clf.source,
-                             *[v for key in self.extra for v in self.log_pair(key)]])
+                             *[v for key in self.extra for v in self.log_pair(key)], int(self.stream.simulated)])
         if self.sec_total % 10 == 0:
             self.log_f.flush()
 
@@ -806,9 +805,13 @@ def report(day):
         print(f"no focus log for {USER} on {day}\n  ({path})")
         return
     hours = collections.defaultdict(collections.Counter)
-    streak = best = 0
+    streak = best = simulated = 0
     with open(path, newline="") as fh:
         for r in csv.DictReader(fh):
+            if r.get("sim") == "1":                  # a made-up signal says nothing about the person's day
+                simulated += 1
+                streak = 0
+                continue
             h = hours[r["time"][11:13]]
             h["total"] += 1
             if r["artifact"] == "1":
@@ -821,6 +824,11 @@ def report(day):
             else:
                 streak = 0
     print(f"Focus log   {USER}   {day}")
+    if simulated:
+        print(f"left out: {simulated / 60:.1f} min read from a simulated signal")
+    if not hours:
+        print("nothing else was logged that day")
+        return
     print(f"{'hour':>5} {'minutes':>8} {'deep':>6} {'focused':>8} {'distr.':>7} {'much':>6} {'artif.':>7}")
     tot = collections.Counter()
     for hh in sorted(hours):

@@ -52,8 +52,8 @@ from xm20.steady import score_run, label_session, checks_text
 from xm20.stream import FS
 from xm20.profile import set_current, is_shared
 from xm20.focus_model import (extract_row, save_session, append_session_index, load_rows, clean_rows, load_meta,
-                              list_sessions, slug, format_report, FEATURE_VERSION, STEADY_TASK)
-from xm20.ui import BG, FG, DIM, PANEL, GREEN, ORANGE, BLUE, FONT, beep, connection_status
+                              list_sessions, slug, format_report, FEATURE_VERSION, STEADY_TASK, ONLY_SIMULATED)
+from xm20.ui import BG, FG, DIM, PANEL, GREEN, ORANGE, BLUE, ACCENT, FONT, beep, connection_status
 from xm20.apps.focus_collect import CollectApp, SIM, AUTO, arg, INTRO_S, CONTACT_GOOD_S, CONTACT_TIMEOUT_S
 
 RUNS = min(3, max(1, arg("--runs", 3, int)))
@@ -125,7 +125,7 @@ class Collect1App(CollectApp):
     def update_name_info(self):
         n = self.n_blocks
         for k, b in self.block_btns.items():
-            b.config(bg=BLUE if k == n else PANEL, fg="white" if k == n else DIM)
+            b.config(bg=ACCENT if k == n else PANEL, fg="white" if k == n else DIM)
         total = (n * (RUN_S + INTRO_S) + (n - 1) * 60) / 60
         self.sub.config(text=f"{n} run{'s' if n > 1 else ''} of {RUN_S / 60:.0f} min, about {total:.0f} min with breaks. "
                              "A letter a second fades in at the dot.\n"
@@ -421,7 +421,8 @@ class Collect1App(CollectApp):
             return
         scored = [score_run(r) for r in self.runs]
         checks = label_session(self.rows, self.runs, scored)
-        path = save_session(self.user, self.rows, raw=raw, esense=es)
+        sim = self.session_sim = self.made_up()
+        path = save_session(self.user, self.rows, raw=raw, esense=es, sim=sim)
         session = path.replace("\\", "/").split("/")[-1][:-4]
         clean = clean_rows(self.rows)
         ns = sum(1 for r in clean if r["label"] == "steady")
@@ -431,7 +432,7 @@ class Collect1App(CollectApp):
             json.dump({
                 "protocol": "collect1", "session": session, "user": self.user, "target": st.TARGET,
                 "letter_s": st.LETTER_S, "fade_s": st.FADE_S, "run_s": RUN_S, "probe_s": PROBE_S,
-                "probe_options": st.PROBE_OPTIONS, "checks": checks, "sim": int(SIM),
+                "probe_options": st.PROBE_OPTIONS, "checks": checks, "sim": int(sim),
                 "runs": [{"t0": run["t0"], "t1": run["t1"], "letters": "".join(run["letters"][:len(run["onsets"])]),
                           "onsets": run["onsets"], "segs": run["segs"], "presses": sorted(run["presses"]),
                           "probes": run["probes"], "outcome": sc["outcome"],
@@ -448,13 +449,14 @@ class Collect1App(CollectApp):
             "missed_presses": ";".join(str(sc["outcome"].count("miss")) for sc in scored),
             "probe_answers": ";".join("-" if a is None else str(a) for a in answers),
             "labels_valid": int(checks["valid"]), "real_p": "" if checks["real_p"] is None else f"{checks['real_p']:.4f}",
-            "sim": int(SIM), "features": FEATURE_VERSION, "raw_s": round(len(raw) / FS),
+            "sim": int(sim), "features": FEATURE_VERSION, "raw_s": round(len(raw) / FS),
         })
         self.checks_report = checks_text(checks, scored)
         self.instr.config(text=f"Session saved, {self.user}")
         self.sub.config(text=f"{len(self.rows)} seconds recorded: {ns} steady and {nu} unsteady ones labelled.\n"
                              + ("Training the model on all your sessions..." if checks["valid"]
-                                else "The labels did not pass their check: retraining on your other sessions..."),
+                                else "The labels did not pass their check: retraining on your other sessions...")
+                             + ("\nThe signal was made up: the session is marked simulated and kept out of every model." if sim else ""),
                         fg=DIM)
         self.summary.delete("1.0", "end")
         self.summary.insert("1.0", f"Saved {path}\n\n{self.checks_report}\n\nTraining...")
@@ -480,6 +482,14 @@ class Collect1App(CollectApp):
                                 fg=GREEN if res["cv_accuracy"] >= 0.75 else ORANGE)
             else:
                 self.sub.config(text=f"{built}. Still too weak to use: see the report below.", fg=ORANGE)
+            if self.session_sim:
+                self.sub.config(text=self.sub.cget("text") + "\nThis session was simulated: it is saved, but not "
+                                                             "part of the model.")
+        elif ONLY_SIMULATED in res:
+            report = (f"No model was trained. This session's signal was made up, and {self.user} has no session recorded "
+                      "from the band.\nSimulated sessions are saved, marked as simulated, and never used for a model.")
+            self.sub.config(text="Session saved and marked simulated. No model is trained from a made-up signal.",
+                            fg=ORANGE)
         elif "need at least" in res or "no training data" in res:
             report = ("Not enough labelled data to train a model yet. It takes 2 runs or more with both steady and "
                       "unsteady seconds.\nThis session is saved: the next one for the same name builds on it.")

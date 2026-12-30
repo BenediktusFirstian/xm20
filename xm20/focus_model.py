@@ -177,8 +177,37 @@ def user_dir(user):
     return os.path.join(DATA_DIR, slug(user))
 
 
-def list_sessions(user):
+def all_sessions(user):
+    """Every saved session of this person (CSV paths, oldest first), simulated ones included."""
     return sorted(glob.glob(os.path.join(user_dir(user), "*.csv")))
+
+
+def sim_marker(csv_path):
+    return csv_path[:-4] + ".sim"
+
+
+def simulated_sessions(user):
+    """The paths of this person's sessions that were recorded from a made-up signal (--sim, or a hub sharing a
+    simulated band). A session says so in two places: an empty <session>.sim file beside it (save_session), and
+    sim = 1 in its row of the sessions list, which is how the sessions saved before 2026-12-30 are known."""
+    paths = all_sessions(user)
+    listed = set()
+    try:
+        with open(os.path.join(DATA_DIR, "sessions.csv"), newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                if str(r.get("sim", "")).strip().lower() in ("1", "true") and slug(r.get("user") or "") == slug(user):
+                    listed.add(r.get("session"))
+    except (OSError, csv.Error, UnicodeDecodeError):
+        pass
+    return [p for p in paths if os.path.exists(sim_marker(p)) or os.path.basename(p)[:-4] in listed]
+
+
+def list_sessions(user):
+    """The sessions of this person that training may use (CSV paths, oldest first): the ones recorded from the
+    band. Simulated sessions are left out, always: no model is ever trained from a made-up signal, so a name that
+    has simulated sessions and nothing else has no model (train() says so)."""
+    sim = set(simulated_sessions(user))
+    return [p for p in all_sessions(user) if p not in sim]
 
 
 def raw_path(csv_path):
@@ -201,13 +230,17 @@ def _write_rows(path, rows, session):
             w.writerow({**r, "session": session})
 
 
-def save_session(user, rows, raw=None, esense=None):
+def save_session(user, rows, raw=None, esense=None, sim=False):
     """Write the labelled rows, and the raw EEG [(t, value)] plus band readings [(t, poorSignal, attention,
-    meditation)] they came from. Returns the CSV path."""
+    meditation)] they came from. sim: the signal was made up; the session is marked (see simulated_sessions).
+    Returns the CSV path."""
     os.makedirs(user_dir(user), exist_ok=True)
     name = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = os.path.join(user_dir(user), name + ".csv")
     _write_rows(path, rows, name)
+    if sim:
+        with open(sim_marker(path), "w", encoding="utf-8") as fh:
+            fh.write("recorded from a made-up signal: left out of training\n")
     if raw:
         es = np.array(esense or [], dtype=float).reshape(-1, 4)
         np.savez_compressed(raw_path(path), raw_t=np.array([t for t, _ in raw], dtype=float),
@@ -280,9 +313,9 @@ def rows_from_raw(rows, raw_file):
 
 
 def load_rows(user, report=None):
-    """Every row of every session of this user. Sessions saved with older features are recomputed from their
-    raw EEG (and the CSV rewritten, so it happens once); sessions without raw EEG are skipped and named in
-    `report` (a list) if one is given."""
+    """Every row of every session of this user that training may use (see list_sessions: simulated sessions are
+    left out). Sessions saved with older features are recomputed from their raw EEG (and the CSV rewritten, so it
+    happens once); sessions without raw EEG are skipped and named in `report` (a list) if one is given."""
     rows = []
     for path in list_sessions(user):
         r = _read_rows(path)
@@ -544,6 +577,7 @@ def steady_check(X, y, sessions, blocks, sec, probe, pred, budget_s=30):
 
 # ---------------------------------------------------------------- training
 KINDS = ("collect", "collect1")
+ONLY_SIMULATED = "only simulated sessions"        # in train()'s error for such a name; the collect apps look for it
 
 
 def train(user, only=None):
@@ -562,6 +596,10 @@ def train(user, only=None):
         only = None
     if only is not None and only not in KINDS:
         raise ValueError(f"--only takes {', '.join(KINDS)} or all, not {only!r}")
+    simulated = len(simulated_sessions(user))
+    if simulated and simulated == len(all_sessions(user)):
+        raise ValueError(f"{user} has {ONLY_SIMULATED} ({simulated}): no model is trained from a made-up signal. "
+                         f"Run xm20.py collect with the band on.")
     skipped = []
     rows = load_rows(user, skipped)
     every = {r["session"] for r in rows}
@@ -580,7 +618,7 @@ def train(user, only=None):
         groups, validation = blocks, "leave-blocks-out (one session: not yet tested on a new day)"
     return _fit_and_save(slug(user), rows, clean, cv_groups=groups, blocks=blocks,
                          extra={"validation": validation, "skipped_sessions": skipped, "only": only,
-                                "sessions_left_out": left_out})
+                                "sessions_left_out": left_out, "simulated_left_out": simulated})
 
 
 def _fit_and_save(name, rows, clean, cv_groups, blocks, extra):
@@ -697,7 +735,7 @@ def train_shared():
     the question is how it does on someone it has never seen; usable only with 2+ people. None if nobody has data."""
     rows, clean = [], []
     for p in people():
-        r = load_rows(p)
+        r = load_rows(p)                            # never a simulated session
         for row in r:
             row["person"] = p
             row["session"] = f"{p}/{row['session']}"
@@ -820,6 +858,8 @@ def format_report(meta):
     lines.append(f"  most separating features (d, + = higher when focused): {feats}")
     if meta.get("skipped_sessions"):
         lines.append(f"  skipped (old features, no raw EEG to recompute them): {', '.join(meta['skipped_sessions'])}")
+    if meta.get("simulated_left_out"):
+        lines.append(f"  left out: {meta['simulated_left_out']} simulated session(s), recorded from a made-up signal")
     lines.append(f"  verdict: {verdict(meta)}")
     return "\n".join(lines)
 

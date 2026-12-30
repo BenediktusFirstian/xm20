@@ -89,6 +89,8 @@ class TwoAppsOneBand(unittest.TestCase):
             self.assertEqual(s.status, "streaming")
             self.assertTrue(connection_status(s)[2])
             self.assertEqual(s.band, "simulation")
+            self.assertFalse(s.sim)                             # the app was not started with --sim ...
+            self.assertTrue(s.simulated)                        # ... but knows its signal is made up
             self.assertIn("attention", s.latest)
         self.assertLess(abs(a.samples - b.samples), st.FS)     # the same signal, give or take one batch
         a.switch_band()

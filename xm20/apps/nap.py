@@ -789,7 +789,8 @@ class NapApp(tk.Tk):
     def snapshot(self):
         n = min(len(self.raw_t), len(self.raw_v))
         info = {
-            "version": 1, "user": self.user, "name": self.name, "sim": SIM,
+            "version": 1, "user": self.user, "name": self.name,
+            "sim": bool(SIM or (self.stream is not None and self.stream.simulated)),    # also through `hub --sim`
             "started": datetime.fromtimestamp(self.t_start).isoformat(timespec="seconds"),
             "t_start": round(self.t_start, 3), "t_end": round(self.t_end or time.time(), 3),
             "finished": self.t_end is not None, "ended_by": self.ended_by,

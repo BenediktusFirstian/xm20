@@ -38,6 +38,12 @@ On Windows, Smart App Control blocks the unsigned Bluetooth library that `bleak`
 
 ## Quick start, in this order
 
+The steps below are also tiles in the home window (on its Sessions and Beside your work pages), which holds the band and starts every app:
+
+```bash
+python xm20app.py                # one window for everything; see "Commands"
+```
+
 Switch the band on, put it on bare forehead skin, and close the XNeuro phone app (the band accepts one
 connection at a time). Then, from the repository root:
 
@@ -69,7 +75,8 @@ Once connected, the panel shows the band's address and whether it is the saved o
 app connects the same way and to the same saved band; only the viewer has the `N` key.
 
 Close each window before starting the next app, because the band takes one connection at a time. To run several
-apps at once (for example `focus` and `switch`), start the hub first and leave it open:
+apps at once (for example `focus` and `switch`), start them from the home window (`python xm20app.py`), which
+shares the band by itself, or start the hub first and leave it open:
 
 ```bash
 python xm20.py hub               # holds the band's connection and shares it; Ctrl+C stops it
@@ -94,6 +101,7 @@ from one letter task and labels each second by how the task was going: steady, o
 
 | Command | What it does |
 |---|---|
+| `python xm20app.py` | The toolkit as one desktop app; `python xm20.py home` is the same. The home window holds the band itself and shares it (it runs the hub inside the window), so every app it starts reads the band through it and several can run at once. At the top is the **Person** button: it shows who is using the band and changes it, to one of the people who already have sessions or a model, or to a new name. The apps pick the name up when they start; one that is already running keeps the person it started with. Below it the window shows the band: connected or not, the contact, the band's address and how many apps are reading. **Connect** on that panel opens the viewer, where the band can be watched connecting and switched for another (`N`); once the band is connected the button reads **Open viewer**, and **Show viewer** while the viewer runs. The home window still connects by itself and keeps the band; the viewer reads it from there. The home page then has three cards, one per group of apps: beside your work (focus, adapt, switch), sessions (collect, collect1, nap, breathe) and views and games (viewer, nap viewer, drone, Flappy). A card says which of its apps are running or stopped with an error, and opens its group's page, with one tile per app; **Home** or Esc leads back. Under the cards, **This week** has a tick on every day (Monday first) on which the person recorded something, and **Recent** shows their latest focus log (the share of clean seconds that were focused or deep focus, and the minutes logged), nap, breathing break and calibration (the number of sessions, and whether a focus model is trained). These are read from the saved logs about every 30 s; seconds, naps and sessions from a made-up signal are not counted. A tile starts its app in its own window, exactly as the command does; three tiles have a second way to start (the nap recorder's saved naps, the switch's dry run, adapt's demo, which has no window, changes the real screen and sound for about 40 s and ends by itself). While an app runs its tile says for how long, with **Show** (bring its window to the front) and **Close** (the same as closing its window; a session that is being saved asks first). An app that does not close within 6 s is called not responding and can be forced to close, which loses what it has not saved; if that app is adapt and it had changed the screen, the colours are put back. An app that stops with an error says so on its tile, with the last lines it printed. **Switch band**, under Connect, does what the viewer's `N` does. The **Simulation** switch lets go of the band and starts every app with `--sim`, each making its own made-up signal; it can only be changed while no app is running. In simulation each tile says what it still saves: `collect` and `collect1` save their session under the name typed, marked simulated and never used for a model; `focus --sim` adds its made-up readings to that person's focus log, marked simulated; and `adapt --sim` still changes the real screen and sound. Closing the home window closes the apps it started (it asks first) and lets go of the band. If `python xm20.py hub` is already running, the home window reads the band's state from that hub and takes over when it closes. `--sim` starts in simulation mode. The terminal tools (`tools.py`) are not in it. |
 | `python xm20.py collect` | The calibration: your name (it becomes the current user), then alternating FOCUS / RELAX blocks with labels, then trains `models/<name>_focus.joblib`. The session's raw EEG is saved next to its rows, so the features can be recomputed when they change. The start screen picks 2 to 8 blocks (default 8, about 5 min) and shows what that name already has; every session adds to the same person's earlier ones and the model retrains on all of them (before / after accuracy shown). A first session needs 4+ blocks to train. FOCUS blocks take turns between letter counting and a typing test (accuracy, net speed and pauses; seconds spent in a pause are left out of training). Options: `--blocks 6` (pre-select, total), `--block-s 45`, `--task letters` / `typing` / `subtract` (one focus task only). |
 | `python xm20.py collect1` | Another way to collect, training the same model on all of a person's sessions of both kinds. One letter a second fades into the next at the dot: press SPACE for every letter except X, hold back on X. 3 runs of 6 minutes (the start screen picks 1 to 3), with a break between runs and a first-time practice. About once a minute a question asks where your attention was just before (one number key). Nothing is scored on screen during a run. At the end each second is labelled steady or unsteady from the key presses, the labels are checked, and the model is retrained. Besides the rows and the raw EEG it saves `<session>.task.json`: every letter, key press and answer. Options: `--runs 2`, `--run-s 360`, `--probe-s 60` (average time between questions), `--practice`. |
 | `python xm20.py viewer` | Two live graphs, the raw EEG and the frequency bands (delta to gamma, share of the signal over the last minute; delta is labelled "eyes" and gamma "muscle", because at the forehead that is mostly what they are), plus an info panel with a **predicted state** worked out from the raw EEG alone, and the reason for it. The state uses theta, alpha and beta only, with blinks cut out, and the signal's roughness for "tense". It is also where a band is connected and chosen (see "Connecting a band"; `N` switches to another band). No user, profile or model, and nothing saved unless `--log` (raw CSV appends to `data/raw/`). `--seconds N` auto-stops. |
@@ -108,6 +116,16 @@ from one letter task and labels each second by how the task was going: steady, o
 | `python xm20.py adapt` | Adaptive focus environment: reacts only to sustained focus changes (60 s smoothing, hysteresis, 3 min dwell, 10 min cooldown, max 3 changes/hour). On sustained low focus the **screen warms** from 6500 K to 4500 K over 90 s (Windows gamma ramp, never below 3400 K) and the **sound** crossfades over 20 s from brown noise at 0.20 to pink noise at 0.25 (or a WAV in `sounds/`); recovery undoes both. Only the app's own volume, capped at 0.5. A small window shows the state with **Pause** (hold the room as it is) and **Quit**. Screen colours and sound are restored on Quit, Ctrl+C, closing the console, or a crash; after a hard kill the next start, or `--reset-screen`, restores them. Warns if Night Light or f.lux is on. Logged to `data/adapt.db`. `--user NAME`, `--sim`, `--seconds N`, `--no-sound`, `--no-screen`, `--no-window`, `--dry-run` (touch nothing), `--demo [FADE_S]` shows both environments in about 35 s, `--simulate-score [scenario]` runs scripted scenarios instantly. Tests: `python -m unittest discover tests`. |
 
 Every app that uses the band accepts `--sim` for synthetic data without it, and `--user NAME` where it makes sense.
+
+**Simulated sessions stay out of the models.** A `collect` or `collect1` session recorded from a made-up signal is
+saved like any other, with an empty `<session>.sim` file beside it and `sim` = 1 in `data/focus/sessions.csv`, and
+training leaves it out: of a person's own model, of the shared model, and of their SingLEM classifier. The signal
+counts as made up with `--sim` and also when the app read it through `hub --sim`, which the app is not told about
+when it starts; a nap recorded that way is marked simulated too. The model's report says how many simulated
+sessions were left out. A name that has simulated sessions and nothing else gets no model at all: `collect --sim`
+runs to the end, saves the session and then says that no model is trained from a made-up signal. The focus app
+marks every second of a made-up signal in its log (`sim` = 1), and `focus --report` leaves those seconds out and
+says how many minutes they were.
 
 The tools print to the terminal and open no window:
 
@@ -127,6 +145,7 @@ The tools print to the terminal and open no window:
 
 ```
 xm20.py                 the apps (python xm20.py <command>), a thin wrapper around xm20/cli.py
+xm20app.py              the home window, the same as python xm20.py home
 tools.py                the terminal tools (python tools.py <command>), the same wrapper
 pyproject.toml          project metadata and the `xm20` and `xm20-tools` commands for `pip install -e .`
 requirements.txt        the dependencies (pyproject.toml reads them from here)
@@ -152,11 +171,15 @@ xm20/
                         smoothing, hysteresis, lenient dwell and the four live levels
   svm.py                read-only copy of the first SVM focus model, kept for reading; it no longer imports
   ui.py                 colours, beep, connection status for the Tk apps
+  launcher.py           the home window without its window: the list of tiles, holding and sharing the band,
+  activity.py           what a person recorded lately, for the home page: this week's days and the latest
+                        focus log, nap, breathing break and calibration (reads the logs, nothing else)
+                        starting and closing the apps as their own programs, and what they printed
   soundscape.py         adapt's sound: seamless looping noise / WAV, equal-power crossfades, own volume only
   screen.py             adapt's screen warmth: gamma ramp per display, gradual fades, backup and guaranteed reset
   paths.py              where data/ and models/ live
-  apps/                 focus_collect, focus_collect1, breathe, nap, nap_viewer, focus, viewer, flappy, drone, adapt,
-                        scan
+  apps/                 home, focus_collect, focus_collect1, breathe, nap, nap_viewer, focus, viewer, flappy, drone,
+                        adapt, switch, hub, scan
 tests/                  unit tests, no band needed (python -m unittest discover tests)
 experiments/            one-off studies behind the numbers in documentation/ (public data, short calibration)
 launchers/              double-click .bat files (Windows)

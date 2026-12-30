@@ -190,6 +190,7 @@ contact the EEG outcome is at luck level, so ratings and typing scores would hav
 | Thought probes during real work | Not built |
 | Drone: freeze on artifacts, sham mode | Not built |
 | Long-clench tab switch and the local hub | Built 2026-12-08 (`switch`, `hub`), tested in simulation; real-band tuning to do |
+| One home window that holds the band and starts every app | Built 2026-12-30 (`python xm20app.py`), tested with stand-in apps and a simulated hub; not yet tried with the real band or the real apps |
 
 ## What would be new
 

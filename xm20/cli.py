@@ -8,6 +8,8 @@ The apps (xm20.py). Three ways to run them, all the same:
   python -m xm20 <command>            from the repository root, or anywhere after `pip install -e .`
   xm20 <command>                      anywhere after `pip install -e .`
 
+  python xm20.py home                 the toolkit as one desktop app: holds the band and starts every app below
+                                      (also `python xm20app.py`)
   python xm20.py viewer               live EEG, brainwave bands and predicted state; also where a band is connected
   python xm20.py collect              calibration: FOCUS / RELAX blocks, then the user's focus model is trained (~5 min)
   python xm20.py collect1             another calibration: STEADY / UNSTEADY inside one letter task (~22 min), same model
@@ -28,7 +30,7 @@ The apps (xm20.py). Three ways to run them, all the same:
   python xm20.py --version            print the toolkit's version
 
 Every app that uses the band accepts --sim (fake data, no band needed). Only one app can hold the band at a time,
-unless the hub is running: then every app reads the band through it.
+unless the home window or the hub is running: then every app reads the band through it.
 No address is needed: the band that streamed last is saved and connects by itself; run the viewer to connect a
 new one or to switch (N).
 
@@ -54,6 +56,7 @@ from .paths import ensure_dirs
 
 # command -> (module, function, fixed leading arguments or None)
 APPS = {
+    "home": ("xm20.apps.home", "main", None),
     "viewer": ("xm20.apps.viewer", "main", None),
     "collect": ("xm20.apps.focus_collect", "main", None),
     "collect1": ("xm20.apps.focus_collect1", "main", None),

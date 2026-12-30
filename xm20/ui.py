@@ -8,11 +8,15 @@ import warnings
 import threading
 import time
 
-BG, FG, DIM, PANEL = "#1e272e", "#f5f6fa", "#808e9b", "#2f3640"
-GREEN, ORANGE, RED, BLUE, PURPLE, GREY = "#05c46b", "#ffa801", "#ff3f34", "#0fbcf9", "#a55eea", "#57606f"
+# The colours of every window: the deep indigo and purple of the band's phone app (XNeuro). BG is behind
+# everything, PANEL a card on it, DIM quiet text, GREY a quiet line or an idle state. What the bright colours
+# mean is the same everywhere: green good, orange weak, red bad, blue simulation or information.
+BG, FG, DIM, PANEL = "#17122e", "#f5f6fa", "#9a93c0", "#251d4a"
+GREEN, ORANGE, RED, BLUE, PURPLE, GREY = "#05c46b", "#ffa801", "#ff3f34", "#0fbcf9", "#c084fc", "#4d4480"
+ACCENT, RAISED, GRID = "#6d4fe0", "#453a80", "#342b5f"     # the main button; a pressed or chosen one; chart lines
 FONT = "Segoe UI"
 LEVEL_COLORS = {"deep focus": "#05c46b", "focused": "#7bed9f", "distracted": "#ffa801",
-                "much distracted": "#ff3f34", "unknown": "#3d3d3d", "artifact": "#57606f"}
+                "much distracted": "#ff3f34", "unknown": "#3a3263", "artifact": "#5d5496"}
 
 try:
     import winsound

@@ -701,7 +701,7 @@ def run_window(session):
     Returns False if Tk is not available (the caller then runs in the terminal only)."""
     try:
         import tkinter as tk
-        from xm20.ui import BG, FG, DIM, PANEL, FONT, sharp_windows
+        from xm20.ui import BG, FG, DIM, PANEL, RAISED, FONT, sharp_windows
         sharp_windows()
         root = tk.Tk()
     except Exception as e:
@@ -711,7 +711,7 @@ def run_window(session):
     root.configure(bg=BG)
     root.attributes("-topmost", True)
     root.resizable(False, False)
-    state = tk.Label(root, font=(FONT, 20, "bold"), fg="#1e272e", width=16, pady=8)
+    state = tk.Label(root, font=(FONT, 20, "bold"), fg=BG, width=16, pady=8)
     state.pack(fill="x", padx=10, pady=(10, 4))
     line1 = tk.Label(root, font=(FONT, 11), fg=FG, bg=BG)
     line1.pack(padx=10)
@@ -719,7 +719,7 @@ def run_window(session):
     line2.pack(padx=10, pady=(0, 8))
     row = tk.Frame(root, bg=BG)
     row.pack(pady=(0, 10))
-    style = dict(font=(FONT, 11, "bold"), width=10, relief="flat", bg=PANEL, fg=FG, activebackground="#485460",
+    style = dict(font=(FONT, 11, "bold"), width=10, relief="flat", bg=PANEL, fg=FG, activebackground=RAISED,
                  activeforeground=FG, cursor="hand2")
     pause = tk.Button(row, text="Pause", command=session.toggle_pause, **style)
     pause.pack(side="left", padx=5)
@@ -742,7 +742,7 @@ def run_window(session):
         now = time.time()
         ad, env = session.ad, session.env
         name = "PAUSED" if session.paused else ad.sm.state
-        state.configure(text=name.replace("_", " "), bg=STATE_COLORS.get(name, "#808e9b"))
+        state.configure(text=name.replace("_", " "), bg=STATE_COLORS.get(name, DIM))
         s = ad.sm.smooth
         focus = f"focus {s:.2f}" if s is not None else "focus --"
         room = "warm" if ad.gov.env != DEFAULT_ENV else "normal"

@@ -30,7 +30,8 @@ python xm20.py viewer --sim
 ```
 
 `python xm20.py` alone lists every app, and `--sim` runs any app that uses the band on made-up data. `collect --sim`
-saves a fake session and changes the current user, so start with the viewer.
+saves a fake session (marked simulated, and never used for a model) and changes the current user, so start with
+the viewer.
 
 ## Use it with the band
 
@@ -41,6 +42,9 @@ Close the XNeuro phone app first, because the band accepts one connection at a t
 | 1 | `python xm20.py viewer` | Finds the band and shows its signal |
 | 2 | `python xm20.py collect` | About 5 minutes of focus and relax blocks, then trains your model |
 | 3 | `python xm20.py focus` | Shows your focus level live |
+
+`python xm20app.py` opens a home window that holds the band and starts these and every other app from one place,
+several at once.
 
 Repeat step 2 on another day or two: the model usually becomes reliable after two or three sessions. On Windows,
 Smart App Control must be off, because it blocks the Bluetooth library.
